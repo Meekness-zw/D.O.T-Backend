@@ -2656,7 +2656,11 @@ app.get('/stores/:storeId/menu', async (req, res) => {
 app.get('/stores/:storeId/partners', async (req, res) => {
   try {
     if (!supabase) throw new Error('Server not configured');
-    return res.json({ stores: await customerPartnerStores(supabase, req.params.storeId) });
+    return res.json({
+      stores: await customerPartnerStores(supabase, req.params.storeId),
+      // Added to delivery when the customer also orders from a partner store.
+      extra_stop_fee_usd: extraStopFeeUsd(),
+    });
   } catch (error) {
     if (error instanceof PartnerError) return res.status(error.status).json({ error: error.message });
     console.error('get /stores/:storeId/partners error:', error);
@@ -6300,10 +6304,25 @@ app.get('/courier/orders/active', requireAuth, requireApprovedCourier, async (re
     const payout = groupStops?.length
       ? Math.round(groupStops.reduce((t, s) => t + computeCourierDeliveryPayoutUsd(s.delivery_fee), 0) * 100) / 100
       : computeCourierDeliveryPayoutUsd(Number(row?.delivery_fee) || 0);
+    // Resuming a grouped job: point the courier at a store not collected yet.
+    const pendingStop = groupStops?.find((s) => ['assigned', 'courier_arrived'].includes(s.status));
+    const current = pendingStop && row && pendingStop.order_id !== row.id
+      ? {
+          ...row,
+          id: pendingStop.order_id,
+          order_number: pendingStop.order_number,
+          status: pendingStop.status,
+          pickup_code: pendingStop.pickup_code,
+          pickup_address: pendingStop.pickup_address,
+          pickup_latitude: pendingStop.pickup_latitude,
+          pickup_longitude: pendingStop.pickup_longitude,
+          stores: { ...(row.stores || {}), store_name: pendingStop.store_name },
+        }
+      : row;
     return res.json({
-      order: row
+      order: current
         ? {
-            ...row,
+            ...current,
             customer,
             group_stops: groupStops,
             courier_payout_estimate: payout,
