@@ -186,7 +186,8 @@ import { createRequireApprovedMerchant } from './merchantApproval.js';
 import * as quickbooksService from './quickbooksService.js';
 import { getUserLanguage, getUserLanguages, render, saveUserLanguage } from './i18n.js';
 import { alertDotTeam } from './teamOrderAlert.js';
-import { PartnerError, adminPartnerView, setStorePartners, customerPartnerStores } from './storePartners.js';
+import { PartnerError, adminPartnerView, setStorePartners, customerPartnerStores, arePartnerStores, extraStopFeeUsd } from './storePartners.js';
+import { collapseGroupJobs, courierGroupStops, groupPayableTotal, groupReadyForCouriers } from './orderGroups.js';
 import { registerBroadcastRoutes } from './broadcastRoutes.js';
 import { registerDeliveryCodeRoutes } from './deliveryCodeRoutes.js';
 import { registerVariantLibraryRoutes, resolveLinkedGroups } from './variantLibrary.js';
@@ -316,6 +317,10 @@ async function findAuthUserByPhone(phone) {
 // the order is actually finished being prepared.
 async function notifyAvailableCouriers(orderId, orderNumber, storeName, { excludeCourierId = null, reopened = false } = {}) {
   if (!supabase) return;
+  // A grouped checkout (partner stores) is offered to couriers as one job, once
+  // every store in it has accepted; the last store to accept triggers this.
+  const { data: groupRow } = await supabase.from('orders').select('group_id').eq('id', orderId).maybeSingle();
+  if (groupRow?.group_id && !(await groupReadyForCouriers(supabase, groupRow.group_id))) return;
   // Text the DOT team's number so someone can get riders online (off until DOT_ORDER_ALERT_PHONES is set).
   alertDotTeam(supabase, { orderNumber, storeName, reopened }).catch(() => {});
   try {
@@ -6243,6 +6248,7 @@ app.get('/courier/orders/active', requireAuth, requireApprovedCourier, async (re
         total_amount,
         delivery_fee,
         status,
+        group_id,
         pickup_code,
         pickup_address,
         pickup_latitude,
@@ -6289,12 +6295,18 @@ app.get('/courier/orders/active', requireAuth, requireApprovedCourier, async (re
     }
 
     const otdFee = getOtdPlatformServiceChargeUsd();
+    // A grouped job: every store to collect from, in order, with its pickup code.
+    const groupStops = row?.group_id ? await courierGroupStops(supabase, row, req.userId) : null;
+    const payout = groupStops?.length
+      ? Math.round(groupStops.reduce((t, s) => t + computeCourierDeliveryPayoutUsd(s.delivery_fee), 0) * 100) / 100
+      : computeCourierDeliveryPayoutUsd(Number(row?.delivery_fee) || 0);
     return res.json({
       order: row
         ? {
             ...row,
             customer,
-            courier_payout_estimate: computeCourierDeliveryPayoutUsd(Number(row.delivery_fee) || 0),
+            group_stops: groupStops,
+            courier_payout_estimate: payout,
             otd_platform_fee_usd: otdFee,
           }
         : null,
@@ -6368,6 +6380,8 @@ app.get('/courier/jobs/open', requireAuth, requireApprovedCourier, async (req, r
         delivery_latitude,
         delivery_longitude,
         customer_id,
+        group_id,
+        created_at,
         stores (
           store_name,
           logo,
@@ -6384,12 +6398,15 @@ app.get('/courier/jobs/open', requireAuth, requireApprovedCourier, async (req, r
       ordersQuery = ordersQuery.not('id', 'in', `(${droppedOrderIds.join(',')})`);
     }
 
-    const { data, error } = await ordersQuery;
+    const { data: rawJobs, error } = await ordersQuery;
 
     if (error) {
       console.error('get /courier/jobs/open error:', error);
       throw new Error(error.message || 'Failed to load jobs');
     }
+
+    // Two partner-store orders from one checkout are one job (both pickups).
+    const data = await collapseGroupJobs(supabase, rawJobs || []);
 
     const customerIds = Array.from(
       new Set((data || []).map((job) => job.customer_id).filter(Boolean)),
@@ -6426,7 +6443,10 @@ app.get('/courier/jobs/open', requireAuth, requireApprovedCourier, async (req, r
               profilePhoto: profile.profile_photo || null,
             }
           : null,
-        courier_payout_estimate: computeCourierDeliveryPayoutUsd(df),
+        // A grouped job pays the courier for each store's delivery fee.
+        courier_payout_estimate: job.group_stops
+          ? Math.round(job.group_stops.reduce((t, s) => t + computeCourierDeliveryPayoutUsd(s.delivery_fee), 0) * 100) / 100
+          : computeCourierDeliveryPayoutUsd(df),
         otd_platform_fee_usd: otdFee,
       };
     });
@@ -6477,7 +6497,7 @@ app.post('/courier/jobs/:id/accept', requireAuth, requireApprovedCourier, async 
     // and releases the order only to the courier whose code matches.
     // Orders accepted since the code moved to acceptance already have one,
     // which the store may have been sent; keep it. Older orders get one now.
-    const { data: codeRow } = await supabase.from('orders').select('pickup_code').eq('id', id).maybeSingle();
+    const { data: codeRow } = await supabase.from('orders').select('pickup_code, group_id').eq('id', id).maybeSingle();
     const pickupCode = codeRow?.pickup_code || String(crypto.randomInt(0, 100)).padStart(2, '0');
     const { data: updated, error: updateError } = await supabase
       .from('orders')
@@ -6508,6 +6528,39 @@ app.post('/courier/jobs/:id/accept', requireAuth, requireApprovedCourier, async 
     });
     if (historyError) {
       console.error('order_status_history insert (assigned) error:', historyError);
+    }
+
+    // A grouped checkout is one job: the same courier collects every store's part.
+    if (codeRow?.group_id) {
+      const { data: siblings } = await supabase
+        .from('orders')
+        .select('id, pickup_code')
+        .eq('group_id', codeRow.group_id)
+        .neq('id', updated.id)
+        .in('status', ['preparing', 'ready'])
+        .is('courier_id', null);
+      for (const sib of siblings || []) {
+        const { data: claimed } = await supabase
+          .from('orders')
+          .update({
+            courier_id: req.userId,
+            status: 'assigned',
+            pickup_code: sib.pickup_code || String(crypto.randomInt(0, 100)).padStart(2, '0'),
+          })
+          .eq('id', sib.id)
+          .in('status', ['preparing', 'ready'])
+          .is('courier_id', null)
+          .select('id')
+          .maybeSingle();
+        if (claimed) {
+          await supabase.from('order_status_history').insert({
+            order_id: sib.id,
+            status: 'assigned',
+            notes: 'Courier accepted job (grouped with partner store order)',
+            changed_by: req.userId,
+          });
+        }
+      }
     }
 
     const { data: courierProf } = await supabase
@@ -6670,7 +6723,7 @@ app.patch('/courier/orders/:id/location', requireAuth, requireApprovedCourier, a
     // the full profile/wallet lookup the other courier routes do.
     const { data: order, error: orderError } = await supabase
       .from('orders')
-      .select('id, courier_id')
+      .select('id, courier_id, group_id')
       .eq('id', id)
       .maybeSingle();
 
@@ -6702,6 +6755,21 @@ app.patch('/courier/orders/:id/location', requireAuth, requireApprovedCourier, a
     if (updateError) {
       console.error('courier location update error:', updateError);
       throw new Error(updateError.message || 'Failed to update location');
+    }
+
+    // Grouped checkout: the same courier carries the partner store's order too,
+    // so its tracking map shows the same position.
+    if (order.group_id) {
+      await supabase
+        .from('orders')
+        .update({
+          courier_latitude: lat,
+          courier_longitude: lng,
+          courier_location_updated_at: updated.courier_location_updated_at,
+        })
+        .eq('group_id', order.group_id)
+        .eq('courier_id', req.userId)
+        .neq('id', id);
     }
 
     // Also the courier's last position, for the admin couriers map.
@@ -7208,11 +7276,149 @@ app.get('/discount-codes/:code/public', promoLookupLimiter, async (req, res) => 
   }
 });
 
-app.post('/orders', requireAuth, async (req, res) => {
+app.post('/orders', requireAuth, (req, res) =>
+  (req.body?.partner_order ? createOrderGroup(req, res) : createOrderHandler(req, res)));
+
+// POST /orders with partner_order: { store_id, items } — one checkout across a
+// store and one of its partner stores (same complex). Each store gets its own
+// normal order (createOrderHandler, unchanged); both share a group_id; the
+// customer pays once for both, and one courier collects from both stores.
+async function createOrderGroup(req, res) {
+  try {
+    if (!supabase) throw new Error('Server not configured');
+    const { partner_order: partner, ...primaryBody } = req.body || {};
+    if (!partner || !partner.store_id || !Array.isArray(partner.items) || partner.items.length === 0) {
+      return res.status(400).json({ error: 'Invalid partner order', details: 'partner_order needs a store_id and items' });
+    }
+    if (!(await arePartnerStores(supabase, primaryBody.store_id, partner.store_id))) {
+      return res.status(400).json({
+        error: 'Stores not linked',
+        details: 'These stores can no longer be ordered from together. Please order from one store at a time.',
+      });
+    }
+    const groupId = crypto.randomUUID();
+    const isWallet = primaryBody.payment_method === 'wallet';
+
+    // Runs the normal single-store order flow and captures its response.
+    const run = async (body, orderGroup) => {
+      const sub = Object.create(req);
+      sub.body = body;
+      sub.orderGroup = orderGroup;
+      const out = { statusCode: 200, body: null };
+      const captured = {
+        status(code) { out.statusCode = code; return captured; },
+        json(payload) { out.body = payload; return captured; },
+      };
+      await createOrderHandler(sub, captured);
+      return out;
+    };
+
+    const first = await run(primaryBody, { groupId, deferWallet: isWallet });
+    if (first.statusCode >= 300) return res.status(first.statusCode).json(first.body);
+    const firstOrder = first.body?.order;
+
+    const second = await run(
+      {
+        store_id: partner.store_id,
+        items: partner.items,
+        payment_method: primaryBody.payment_method,
+        delivery_notes: primaryBody.delivery_notes,
+      },
+      { groupId, extraStop: true, deferWallet: isWallet },
+    );
+    if (second.statusCode >= 300) {
+      await cancelUnpaidGroupOrders([firstOrder]);
+      return res.status(second.statusCode).json(second.body);
+    }
+    const secondOrder = second.body?.order;
+    // One drop-off, one code: the customer gives the courier a single delivery code.
+    if (firstOrder?.delivery_code && secondOrder?.id) {
+      await supabase.from('orders').update({ delivery_code: firstOrder.delivery_code }).eq('id', secondOrder.id);
+      secondOrder.delivery_code = firstOrder.delivery_code;
+    }
+    const total = Math.round((Number(firstOrder.total_amount) + Number(secondOrder.total_amount)) * 100) / 100;
+
+    if (isWallet) {
+      try {
+        const prevBalance = await getWalletBalance(req.userId, 'customer');
+        if (prevBalance < total) {
+          throw new Error(`Your wallet balance is $${prevBalance.toFixed(2)}, which doesn't cover this $${total.toFixed(2)} order.`);
+        }
+        const { error: debitError } = await supabase.from('wallet_transactions').insert({
+          user_id: req.userId,
+          user_type: 'customer',
+          transaction_type: 'payment',
+          amount: -total,
+          balance_after: Math.round((prevBalance - total) * 100) / 100,
+          description: `Order payment: ${firstOrder.order_number} + ${secondOrder.order_number}`,
+          reference_id: firstOrder.id,
+          status: 'completed',
+        });
+        if (debitError) throw new Error(debitError.message || 'Failed to debit wallet');
+        const { data: walletPayment, error: walletPaymentError } = await supabase
+          .from('payments')
+          .insert({
+            order_id: firstOrder.id,
+            customer_id: req.userId,
+            amount: total,
+            currency: 'USD',
+            payment_method: 'wallet',
+            payment_provider: 'DOT Wallet',
+            transaction_id: `WALLET-${firstOrder.id}`,
+            status: 'completed',
+          })
+          .select('*')
+          .single();
+        if (walletPaymentError) throw new Error(walletPaymentError.message || 'Failed to record wallet payment');
+        await finalizeOrderPaymentFromPesepay({ payment: walletPayment, paymentStatus: 'completed', transaction: null });
+      } catch (walletErr) {
+        console.error('group wallet payment error:', walletErr);
+        await cancelUnpaidGroupOrders([firstOrder, secondOrder]);
+        return res.status(400).json({ error: 'Wallet payment failed', details: walletErr.message || 'Please try another way to pay.' });
+      }
+    }
+
+    const { data: fresh } = await supabase.from('orders').select('*').eq('group_id', groupId);
+    const byId = new Map((fresh || []).map((o) => [o.id, o]));
+    return res.status(201).json({
+      order: byId.get(firstOrder.id) || firstOrder,
+      partner_order: byId.get(secondOrder.id) || secondOrder,
+      group_id: groupId,
+      total_amount: total,
+    });
+  } catch (error) {
+    console.error('post /orders (group) error:', error);
+    return res.status(500).json({ error: 'Failed to place order', details: error.message || 'Please try again later' });
+  }
+}
+
+/** Undo orders from a grouped checkout that could not be completed (never paid). */
+async function cancelUnpaidGroupOrders(orders) {
+  for (const o of orders.filter(Boolean)) {
+    const { data: cancelled } = await supabase
+      .from('orders')
+      .update({ status: 'cancelled', payment_status: 'failed' })
+      .eq('id', o.id)
+      .eq('status', 'awaiting_payment')
+      .select('id')
+      .maybeSingle();
+    // Give back a discount-code use claimed by this order.
+    if (cancelled && o.discount_code) {
+      await supabase.from('discount_code_redemptions').delete().eq('order_id', o.id);
+    }
+  }
+}
+
+// One store's order. createOrderGroup also calls this, with req.orderGroup =
+// { groupId, extraStop, deferWallet }: extraStop is the partner store's order
+// (delivery fee is the extra-stop fee, no discount code, no customer push);
+// deferWallet leaves the wallet charge to createOrderGroup (once, for both).
+async function createOrderHandler(req, res) {
   try {
     if (!supabase) throw new Error('Server not configured');
 
     const { items, store_id, payment_method, delivery_notes, discount_code } = req.body || {};
+    const group = req.orderGroup || null;
 
     if (!Array.isArray(items) || items.length === 0) {
       return res.status(400).json({
@@ -7468,14 +7674,15 @@ app.post('/orders', requireAuth, async (req, res) => {
       }
     }
 
-    const deliveryFee = calculateDeliveryFee(distanceKm);
+    // The partner store's order in a grouped checkout only adds the extra-stop fee.
+    const deliveryFee = group?.extraStop ? extraStopFeeUsd() : calculateDeliveryFee(distanceKm);
     const tax = 0;
 
     // Discount code — re-validated here (not just trusted from an earlier
     // /discount-codes/apply preview call) so it can't be redeemed twice by
     // previewing once and submitting multiple orders.
     let discountResult = null;
-    if (discount_code && String(discount_code).trim()) {
+    if (!group?.extraStop && discount_code && String(discount_code).trim()) {
       discountResult = await validateDiscountCode({
         code: discount_code,
         customerId: req.userId,
@@ -7501,7 +7708,7 @@ app.post('/orders', requireAuth, async (req, res) => {
     // discount code slot or creating anything else — an order that can't be
     // paid for shouldn't have any side effects. The wallet is spend-only (no
     // partial/split payment): it either covers the whole order or it doesn't.
-    if (payment_method === 'wallet') {
+    if (payment_method === 'wallet' && !group?.deferWallet) {
       const currentBalance = await getWalletBalance(req.userId, 'customer');
       if (currentBalance < totalAmount) {
         return res.status(400).json({
@@ -7552,6 +7759,7 @@ app.post('/orders', requireAuth, async (req, res) => {
         delivery_code: deliveryCode,
         customer_id: req.userId,
         store_id,
+        group_id: group?.groupId || null,
         status: orderStatus,
         subtotal: subtotal,
         // Full rider-facing delivery fee. Promo codes must never mutate this.
@@ -7608,7 +7816,8 @@ app.post('/orders', requireAuth, async (req, res) => {
       throw new Error(itemsError.message || 'Failed to create order items');
     }
 
-    try {
+    // The partner store's order in a grouped checkout sends no customer push.
+    if (!group?.extraStop) try {
       await notifyCustomerOrderPlaced(supabase, {
         customerId: req.userId,
         orderId: order.id,
@@ -7680,7 +7889,7 @@ app.post('/orders', requireAuth, async (req, res) => {
     // identical regardless of payment method — the only difference is what
     // triggers the finalize (a webhook vs. this synchronous debit).
     let finalOrder = order;
-    if (payment_method === 'wallet') {
+    if (payment_method === 'wallet' && !group?.deferWallet) {
       try {
         const prevBalance = await getWalletBalance(req.userId, 'customer');
         if (prevBalance < totalAmount) {
@@ -7745,7 +7954,7 @@ app.post('/orders', requireAuth, async (req, res) => {
       details: error.message || 'Please try again later',
     });
   }
-});
+}
 
 // GET /merchant/dashboard-stats — real-time KPIs, revenue by day, best products, categories (from DB)
 app.get('/merchant/dashboard-stats', requireAuth, async (req, res) => {
@@ -9079,7 +9288,7 @@ app.post('/payments/pesepay/start', requireAuth, async (req, res) => {
     // Validate order belongs to user and is awaiting payment
     const { data: ord, error: ordErr } = await supabase
       .from('orders')
-      .select('id, customer_id, order_number, status, payment_method, payment_status, total_amount')
+      .select('id, customer_id, order_number, status, payment_method, payment_status, total_amount, group_id')
       .eq('id', orderId)
       .maybeSingle();
 
@@ -9092,7 +9301,8 @@ app.post('/payments/pesepay/start', requireAuth, async (req, res) => {
     if (ord.payment_method !== 'pesepay' || ord.status !== 'awaiting_payment') {
       return res.status(400).json({ error: 'Order is not awaiting Pesepay payment' });
     }
-    const expected = Number(ord.total_amount);
+    // A grouped order (two partner stores, one checkout) is paid for as a whole.
+    const expected = await groupPayableTotal(supabase, ord);
     if (!Number.isFinite(expected) || Math.abs(expected - Number(amount)) > 0.02) {
       return res.status(400).json({ error: 'Amount mismatch', details: 'amount must match the order total' });
     }
@@ -9188,7 +9398,7 @@ app.post('/payments/pesepay/direct', requireAuth, async (req, res) => {
 
     const { data: ord, error: ordErr } = await supabase
       .from('orders')
-      .select('id, customer_id, order_number, status, payment_method, payment_status, total_amount')
+      .select('id, customer_id, order_number, status, payment_method, payment_status, total_amount, group_id')
       .eq('id', orderId)
       .maybeSingle();
 
@@ -9197,7 +9407,8 @@ app.post('/payments/pesepay/direct', requireAuth, async (req, res) => {
     if (ord.payment_method !== 'pesepay' || ord.status !== 'awaiting_payment') {
       return res.status(400).json({ error: 'Order is not awaiting Pesepay payment' });
     }
-    const expected = Number(ord.total_amount);
+    // A grouped order (two partner stores, one checkout) is paid for as a whole.
+    const expected = await groupPayableTotal(supabase, ord);
     if (!Number.isFinite(expected) || Math.abs(expected - Number(amount)) > 0.02) {
       return res.status(400).json({ error: 'Amount mismatch', details: 'amount must match the order total' });
     }
@@ -9345,7 +9556,7 @@ app.post('/payments/ecocash/start', requireAuth, async (req, res) => {
 
     const { data: ord, error: ordErr } = await supabase
       .from('orders')
-      .select('id, customer_id, order_number, status, payment_method, payment_status, total_amount')
+      .select('id, customer_id, order_number, status, payment_method, payment_status, total_amount, group_id')
       .eq('id', orderId)
       .maybeSingle();
     if (ordErr || !ord) return res.status(404).json({ error: 'Order not found' });
@@ -9356,7 +9567,8 @@ app.post('/payments/ecocash/start', requireAuth, async (req, res) => {
     if (ord.payment_method !== 'ecocash' || ord.status !== 'awaiting_payment') {
       return res.status(400).json({ error: 'Order is not awaiting EcoCash payment' });
     }
-    const amount = Number(ord.total_amount);
+    // A grouped order (two partner stores, one checkout) is paid for as a whole.
+    const amount = await groupPayableTotal(supabase, ord);
     if (!Number.isFinite(amount) || amount <= 0) {
       return res.status(400).json({ error: 'Invalid order total' });
     }
@@ -9820,7 +10032,7 @@ app.post('/payments/smilepay/start', requireAuth, async (req, res) => {
     }
     const { data: ord, error: ordErr } = await supabase
       .from('orders')
-      .select('id, customer_id, order_number, status, payment_method, payment_status, total_amount')
+      .select('id, customer_id, order_number, status, payment_method, payment_status, total_amount, group_id')
       .eq('id', orderId)
       .maybeSingle();
     if (ordErr || !ord) return res.status(404).json({ error: 'Order not found' });
@@ -9831,7 +10043,8 @@ app.post('/payments/smilepay/start', requireAuth, async (req, res) => {
     if (['paid', 'completed'].includes(String(ord.payment_status || '').toLowerCase())) {
       return res.status(409).json({ error: 'Order already paid', alreadyPaid: true });
     }
-    const expected = Number(ord.total_amount);
+    // A grouped order (two partner stores, one checkout) is paid for as a whole.
+    const expected = await groupPayableTotal(supabase, ord);
     if (!Number.isFinite(expected) || Math.abs(expected - Number(amount)) > 0.02) {
       return res.status(400).json({ error: 'Amount mismatch', details: 'amount must match the order total' });
     }

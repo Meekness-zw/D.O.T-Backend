@@ -691,6 +691,104 @@ async function refundLatePaymentForCancelledOrder(order, payment) {
 }
 
 /**
+ * A grouped checkout (store + partner store) is paid with one payment on the
+ * group's first order. Mark each other order in the group paid too: its own
+ * 0.00 payment row pointing at the real payment (so earnings and refunds stay
+ * per order without double-counting), the store's earnings, and the store's
+ * "payment confirmed" notification. Safe to run more than once.
+ */
+async function finalizeGroupSiblings(primary, payment) {
+  const done = [];
+  const { data: siblings, error } = await supabase
+    .from('orders')
+    .select('id, order_number, store_id, status, subtotal, total_amount, payment_status, payment_method, customer_id')
+    .eq('group_id', primary.group_id)
+    .neq('id', primary.id);
+  if (error) {
+    console.error('[OrderGroup] failed to load partner orders:', error);
+    return done;
+  }
+
+  for (const sib of siblings || []) {
+    if (sib.payment_status === 'paid' || sib.status === 'cancelled') continue;
+    try {
+      const { platformCommission, merchantEarnings } = computeSubtotalSplit(sib.subtotal);
+      const { data: updated } = await supabase
+        .from('orders')
+        .update({
+          payment_status: 'paid',
+          status: 'pending',
+          platform_commission_amount: platformCommission,
+          merchant_earnings_amount: merchantEarnings,
+        })
+        .eq('id', sib.id)
+        .eq('status', 'awaiting_payment')
+        .select('*')
+        .maybeSingle();
+      if (!updated) continue; // already moved on (or cancelled) in another request
+
+      const { data: sibPayment } = await supabase
+        .from('payments')
+        .upsert(
+          {
+            order_id: sib.id,
+            customer_id: sib.customer_id,
+            amount: 0,
+            currency: payment.currency || 'USD',
+            payment_method: payment.payment_method || sib.payment_method,
+            payment_provider: payment.payment_provider || null,
+            transaction_id: `GROUP-${payment.id}-${sib.id}`,
+            status: 'completed',
+            metadata: { group_payment_id: payment.id, group_order_id: primary.id, share: Number(sib.total_amount || 0) },
+          },
+          { onConflict: 'transaction_id' },
+        )
+        .select('id')
+        .single();
+
+      const { data: store } = await supabase
+        .from('stores')
+        .select('merchant_id, store_name')
+        .eq('id', sib.store_id)
+        .maybeSingle();
+
+      if (quickbooksService.isConfigured()) {
+        quickbooksService.syncOrder(updated).catch((err) => {
+          console.error('QuickBooks order sync failed (non-fatal):', err.message);
+        });
+      }
+
+      if (store?.merchant_id && merchantEarnings > 0 && sibPayment?.id) {
+        await recordMerchantEarningsForOrderPayment({
+          merchantUserId: store.merchant_id,
+          paymentId: sibPayment.id,
+          amount: merchantEarnings,
+          orderNumber: sib.order_number,
+        });
+      }
+
+      if (store?.merchant_id) {
+        const numLabel = sib.order_number ? `#${sib.order_number}` : ['New order'];
+        await insertUserNotification(supabase, {
+          userId: store.merchant_id,
+          title: 'Payment confirmed — start preparing',
+          message: ['{order} payment received (${amount}). The order is waiting for your confirmation.', { order: numLabel, amount: Number(sib.total_amount || 0).toFixed(2) }],
+          type: 'order',
+          referenceId: sib.id,
+          audience: 'merchant',
+          data: { orderId: sib.id, orderNumber: sib.order_number },
+        }).catch((err) => console.warn('[OrderGroup] merchant notification failed (non-fatal):', err?.message));
+      }
+
+      done.push({ id: sib.id, storeName: store?.store_name || null, total: Number(sib.total_amount || 0) });
+    } catch (err) {
+      console.error('[OrderGroup] failed to finalize partner order', sib.id, err?.message || err);
+    }
+  }
+  return done;
+}
+
+/**
  * After Pesepay confirms a payment linked to an order: mark order paid, apply merchant split.
  */
 // Exported so a synchronous payment method (wallet) can reuse the exact same
@@ -702,7 +800,7 @@ export async function finalizeOrderPaymentFromPesepay({ payment, paymentStatus, 
   const { data: order, error: orderLoadError } = await supabase
     .from('orders')
     .select(
-      'id, order_number, customer_id, store_id, status, subtotal, delivery_fee, total_amount, payment_status, payment_method',
+      'id, order_number, customer_id, store_id, status, subtotal, delivery_fee, total_amount, payment_status, payment_method, group_id',
     )
     .eq('id', payment.order_id)
     .maybeSingle();
@@ -797,12 +895,15 @@ export async function finalizeOrderPaymentFromPesepay({ payment, paymentStatus, 
       }
     }
 
+    // Partner-store orders in the same checkout are covered by this payment.
+    const siblings = order.group_id ? await finalizeGroupSiblings(order, payment) : [];
+
     // Popup to the DOT team's phone: a paid order just came in.
     alertDotTeamNewOrder(supabase, {
       orderId: updatedOrder.id,
       orderNumber: order.order_number,
-      storeName: store?.store_name,
-      totalAmount: order.total_amount,
+      storeName: [store?.store_name, ...siblings.map((s) => s.storeName)].filter(Boolean).join(' + '),
+      totalAmount: Math.round((Number(order.total_amount || 0) + siblings.reduce((t, s) => t + s.total, 0)) * 100) / 100,
     }).catch(() => {});
 
     return { order: updatedOrder, walletTransaction: merchantTx };
