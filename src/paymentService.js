@@ -5,6 +5,7 @@ import { getPesepayConfig } from './pesepayConfig.js';
 import { supabaseAdmin } from './supabaseAdminClient.js';
 import { computeSubtotalSplit, recordMerchantEarningsForOrderPayment } from './orderPaymentSplit.js';
 import { insertUserNotification } from './orderNotifications.js';
+import { alertDotTeamNewOrder } from './teamOrderAlert.js';
 import { getWalletBalance } from './walletLedger.js';
 import * as quickbooksService from './quickbooksService.js';
 
@@ -724,7 +725,7 @@ export async function finalizeOrderPaymentFromPesepay({ payment, paymentStatus, 
 
     const { data: store, error: storeError } = await supabase
       .from('stores')
-      .select('merchant_id')
+      .select('merchant_id, store_name')
       .eq('id', order.store_id)
       .maybeSingle();
 
@@ -795,6 +796,14 @@ export async function finalizeOrderPaymentFromPesepay({ payment, paymentStatus, 
         console.warn('[Pesepay] merchant in-app notification failed (non-fatal):', notifyErr?.message);
       }
     }
+
+    // Popup to the DOT team's phone: a paid order just came in.
+    alertDotTeamNewOrder(supabase, {
+      orderId: updatedOrder.id,
+      orderNumber: order.order_number,
+      storeName: store?.store_name,
+      totalAmount: order.total_amount,
+    }).catch(() => {});
 
     return { order: updatedOrder, walletTransaction: merchantTx };
   }
