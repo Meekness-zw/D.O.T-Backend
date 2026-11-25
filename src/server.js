@@ -186,6 +186,7 @@ import { createRequireApprovedMerchant } from './merchantApproval.js';
 import * as quickbooksService from './quickbooksService.js';
 import { getUserLanguage, getUserLanguages, render, saveUserLanguage } from './i18n.js';
 import { alertDotTeam } from './teamOrderAlert.js';
+import { PartnerError, adminPartnerView, setStorePartners, customerPartnerStores } from './storePartners.js';
 import { registerBroadcastRoutes } from './broadcastRoutes.js';
 import { registerDeliveryCodeRoutes } from './deliveryCodeRoutes.js';
 import { registerVariantLibraryRoutes, resolveLinkedGroups } from './variantLibrary.js';
@@ -2645,6 +2646,19 @@ app.get('/stores/:storeId/menu', async (req, res) => {
 });
 
 // GET /stores/:storeId/delivery-fee?delivery_lat=&delivery_lng= — estimate delivery fee for a store
+// GET /stores/:storeId/partners — stores in the same complex the customer can
+// also order from in this order (one payment, one courier).
+app.get('/stores/:storeId/partners', async (req, res) => {
+  try {
+    if (!supabase) throw new Error('Server not configured');
+    return res.json({ stores: await customerPartnerStores(supabase, req.params.storeId) });
+  } catch (error) {
+    if (error instanceof PartnerError) return res.status(error.status).json({ error: error.message });
+    console.error('get /stores/:storeId/partners error:', error);
+    return res.status(500).json({ error: 'Failed to load partner stores', details: error.message || 'Please try again later' });
+  }
+});
+
 app.get('/stores/:storeId/delivery-fee', async (req, res) => {
   try {
     if (!supabase) throw new Error('Server not configured');
@@ -13254,6 +13268,43 @@ app.get('/admin/stores/:id', requireAdmin, async (req, res) => {
   } catch (error) {
     console.error('get /admin/stores/:id error:', error);
     return res.status(500).json({ error: 'Failed to load store', details: error.message || 'Please try again later' });
+  }
+});
+
+// GET /admin/stores/:id/partners — nearby stores an admin can tick as partners
+// (customers of one may add items from the other, pay once, one courier).
+app.get('/admin/stores/:id/partners', requireAdmin, async (req, res) => {
+  try {
+    if (!supabase) throw new Error('Server not configured');
+    return res.json(await adminPartnerView(supabase, req.params.id));
+  } catch (error) {
+    if (error instanceof PartnerError) return res.status(error.status).json({ error: error.message });
+    console.error('get /admin/stores/:id/partners error:', error);
+    return res.status(500).json({ error: 'Failed to load partner stores', details: error.message || 'Please try again later' });
+  }
+});
+
+// PUT /admin/stores/:id/partners — { partner_ids: [...] } is the full ticked list.
+app.put('/admin/stores/:id/partners', requireAdmin, async (req, res) => {
+  try {
+    if (!supabase) throw new Error('Server not configured');
+    const admin = req.adminUser || req.controller || null;
+    const result = await setStorePartners(supabase, req.params.id, req.body?.partner_ids, {
+      createdBy: admin?.username || req.dashboardRole || null,
+    });
+    if (result.added.length || result.removed.length) {
+      await logAdminAction({
+        req,
+        user: admin,
+        action: 'store.partners_updated',
+        detail: { store_id: req.params.id, added: result.added, removed: result.removed },
+      }).catch(() => {});
+    }
+    return res.json(await adminPartnerView(supabase, req.params.id));
+  } catch (error) {
+    if (error instanceof PartnerError) return res.status(error.status).json({ error: error.message });
+    console.error('put /admin/stores/:id/partners error:', error);
+    return res.status(500).json({ error: 'Failed to save partner stores', details: error.message || 'Please try again later' });
   }
 });
 
