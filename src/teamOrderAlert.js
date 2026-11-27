@@ -19,6 +19,11 @@ import axios from 'axios';
 
 const EXPO_PUSH_URL = 'https://exp.host/--/api/v2/push/send';
 
+/** Where tapping a team alert goes: the merchant dashboard's team area (stores DOT manages). */
+export function teamDashboardUrl() {
+  return String(process.env.DOT_TEAM_DASHBOARD_URL || '').trim() || 'https://merchant.deliveryontime.org/team';
+}
+
 /** "+263 77 123 4567" or "0771234567" → "+263771234567". */
 export function alertPhone(raw) {
   const digits = String(raw || '').replace(/\D/g, '');
@@ -115,7 +120,7 @@ async function pushToTeam(supabase, { title, body, data }) {
       priority: 'high',
       channelId: 'default',
       // 'all' so the app shows it whichever role the team account is signed in as.
-      data: { ...data, audience: 'all' },
+      data: { ...data, audience: 'all', url: teamDashboardUrl() },
     }));
     const res = await axios.post(EXPO_PUSH_URL, messages, {
       headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
