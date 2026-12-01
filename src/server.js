@@ -3811,6 +3811,21 @@ app.patch('/merchant/stores/:storeId/categories/:categoryId', requireAuth, async
   }
 });
 
+// PATCH /merchant/stores/:storeId/category-order { category_ids } — the whole
+// tab order in one go (as on the admin dashboard; see saveStoreDisplayOrder).
+app.patch('/merchant/stores/:storeId/category-order', requireAuth, async (req, res) => {
+  try {
+    const { data: store } = await supabase.from('stores').select('id').eq('id', req.params.storeId).eq('merchant_id', req.userId).maybeSingle();
+    if (!store) return res.status(403).json({ error: 'Forbidden' });
+    const result = await saveStoreDisplayOrder('product_categories', req.params.storeId, req.body?.category_ids);
+    if (result.error) return res.status(result.status).json({ error: result.error });
+    return res.json(result);
+  } catch (error) {
+    console.error('patch /merchant/stores/:storeId/category-order error:', error);
+    return res.status(500).json({ error: 'Failed to save category order', details: error.message });
+  }
+});
+
 app.delete('/merchant/stores/:storeId/categories/:categoryId', requireAuth, async (req, res) => {
   try {
     const { storeId, categoryId } = req.params;
