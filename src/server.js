@@ -191,6 +191,7 @@ import { collapseGroupJobs, courierGroupStops, groupPayableTotal, groupReadyForC
 import { registerBroadcastRoutes } from './broadcastRoutes.js';
 import { registerDeliveryCodeRoutes } from './deliveryCodeRoutes.js';
 import { registerVariantLibraryRoutes, resolveLinkedGroups } from './variantLibrary.js';
+import { registerStoreBranchRoutes, loadBranchesByStore, chooseBranch, loadMainBranchName, insertBranches, normalizeBranchInput, attachBranchNames } from './storeBranches.js';
 import { rateLimit, ipKeyGenerator } from 'express-rate-limit';
 
 const app = express();
@@ -1386,6 +1387,8 @@ function dashboardRoleCanAccess(role, method, path) {
     if (method === 'PATCH' && /^\/admin\/stores\/[^/]+\/(product|category)-order$/.test(path)) return true;
     // Saved variants are part of managing a store's menu.
     if (/^\/admin\/stores\/[^/]+\/variant-groups(\/[^/]+)?$/.test(path)) return true;
+    // So are its branches (other locations of the same store).
+    if (/^\/admin\/stores\/[^/]+\/(branches(\/[^/]+)?|main-branch)$/.test(path)) return true;
     // Sharing a store's product list with another store — same full read/write
     // access a merchant has to their own sharing inbox/outbox, just scoped to
     // whichever store this dashboard account is managing.
@@ -1850,6 +1853,25 @@ app.get('/stores', optionalAuth, async (req, res) => {
     // *tighter* radius than the cap (e.g. "I only deliver 5km out"), but
     // nothing shows a regular customer past MAX_DELIVERY_RADIUS_KM (deliveryFee.js)
     // regardless of what they've configured.
+    const branchesByStore = await loadBranchesByStore(supabaseAdmin, stores.map((s) => s.id));
+    if (branchesByStore.size) {
+      stores = stores.map((s) => {
+        const branches = branchesByStore.get(s.id);
+        if (!branches?.length) return s;
+        const { location } = chooseBranch(s, branches, hasLocation ? userLat : null, hasLocation ? userLng : null);
+        return {
+          ...s,
+          latitude: location.latitude,
+          longitude: location.longitude,
+          is_open: location.is_open,
+          operating_hours: location.operating_hours,
+          delivery_radius_km: location.delivery_radius_km,
+          branch_count: branches.length + 1,
+          nearest_branch: location.name || null,
+        };
+      });
+    }
+
     if (hasLocation) {
       stores = stores.map((s) => {
         if (s.latitude == null || s.longitude == null) {
@@ -2679,16 +2701,20 @@ app.get('/stores/:storeId/delivery-fee', async (req, res) => {
     }
     const { data: store, error } = await supabase
       .from('stores')
-      .select('latitude, longitude, merchants!inner ( is_active, approval_status )')
+      .select('id, latitude, longitude, is_active, is_open, operating_hours, delivery_radius_km, merchants!inner ( is_active, approval_status )')
       .eq('id', storeId)
       .eq('is_active', true)
       .eq('merchants.is_active', true)
       .eq('merchants.approval_status', 'approved')
       .maybeSingle();
     if (error || !store) return res.status(404).json({ error: 'Store not found' });
-    const distanceKm = haversineKm(store.latitude, store.longitude, deliveryLat, deliveryLng);
+    // A store with branches delivers from the one that would take this order.
+    const branches = (await loadBranchesByStore(supabase, [store.id])).get(store.id) || [];
+    const pickup = branches.length ? chooseBranch(store, branches, deliveryLat, deliveryLng).location : store;
+    const distanceKm = haversineKm(pickup.latitude, pickup.longitude, deliveryLat, deliveryLng);
     const quote = deliveryFeeQuote(distanceKm);
     return res.json({
+      ...(branches.length ? { branch_name: pickup.name || null } : {}),
       delivery_fee: quote.fee,
       distance_km: quote.distance_km,
       is_capped: quote.capped,
@@ -5491,6 +5517,7 @@ app.get('/orders/:id', requireAuth, async (req, res) => {
     if (!order) {
       return res.status(404).json({ error: 'Order not found' });
     }
+    await attachBranchNames(supabase, [order]);
 
     // Ensure user is involved in the order (customer, merchant, or courier)
     const { data: store, error: storeError } = await supabase
@@ -7514,9 +7541,14 @@ async function createOrderHandler(req, res) {
       });
     }
 
-    const orderEligibility = assertStoreAcceptingOrders(store);
-    if (!orderEligibility.ok) {
-      return res.status(orderEligibility.status).json(orderEligibility.body);
+    // A store with branches: the order goes to the nearest branch that is open
+    // and delivers to the customer (chosen below, once the address is known).
+    const storeBranches = (await loadBranchesByStore(supabase, [store.id])).get(store.id) || [];
+    if (!storeBranches.length) {
+      const orderEligibility = assertStoreAcceptingOrders(store);
+      if (!orderEligibility.ok) {
+        return res.status(orderEligibility.status).json(orderEligibility.body);
+      }
     }
 
     if (
@@ -7557,6 +7589,30 @@ async function createOrderHandler(req, res) {
         error: 'Missing delivery address',
         details: 'A default saved address with coordinates is required to place an order',
       });
+    }
+
+    // Where the rider collects the order: the store, or the branch taking it.
+    let pickup = store;
+    let branchFields = {};
+    if (storeBranches.length) {
+      const pick = chooseBranch(store, storeBranches, defAddr.latitude, defAddr.longitude);
+      const branchEligibility = assertStoreAcceptingOrders({
+        is_active: store.is_active,
+        is_open: pick.location.is_open,
+        operating_hours: pick.location.operating_hours,
+      });
+      if (!branchEligibility.ok) {
+        return res.status(branchEligibility.status).json(branchEligibility.body);
+      }
+      const mainName = pick.location.branch_id ? null : await loadMainBranchName(supabase, store.id);
+      pickup = {
+        address_line1: pick.location.address_line1 || store.address_line1,
+        city: pick.location.city || store.city,
+        latitude: pick.location.latitude,
+        longitude: pick.location.longitude,
+        delivery_radius_km: pick.location.delivery_radius_km,
+      };
+      branchFields = { branch_id: pick.location.branch_id, branch_name: pick.location.name || mainName || null };
     }
 
     const deliveryAddress = `${defAddr.address_line1}, ${defAddr.city}`;
@@ -7670,7 +7726,7 @@ async function createOrderHandler(req, res) {
     // -------------------------------------------------------------------------
 
     const distanceKm = haversineKm(
-      store.latitude, store.longitude,
+      pickup.latitude, pickup.longitude,
       defAddr.latitude, defAddr.longitude,
     );
 
@@ -7678,7 +7734,7 @@ async function createOrderHandler(req, res) {
     // reaching one anyway (address changed after opening the store, a shared
     // store link). Unrestricted-browsing accounts see every store, so they
     // can order from any of them, same as the listing.
-    const radiusKm = storeDeliveryRadiusKm(store);
+    const radiusKm = storeDeliveryRadiusKm(pickup);
     if (Number.isFinite(distanceKm) && distanceKm > radiusKm) {
       const { data: browsingProfile } = await supabase
         .from('user_profiles')
@@ -7790,9 +7846,10 @@ async function createOrderHandler(req, res) {
         total_amount: totalAmount,
         payment_method,
         payment_status: paymentStatus,
-        pickup_address: `${store.address_line1}, ${store.city}`,
-        pickup_latitude: store.latitude,
-        pickup_longitude: store.longitude,
+        pickup_address: `${pickup.address_line1}, ${pickup.city}`,
+        pickup_latitude: pickup.latitude,
+        pickup_longitude: pickup.longitude,
+        ...branchFields,
         delivery_address: deliveryAddress,
         delivery_latitude: defAddr.latitude,
         delivery_longitude: defAddr.longitude,
@@ -8271,6 +8328,14 @@ app.post('/merchant-control/merchants', requireMerchantController, async (req, r
     if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) {
       return res.status(400).json({ error: 'Pick the store’s location on the map.' });
     }
+    // Check the branches before anything is made.
+    for (const [index, branch] of (Array.isArray(body.branches) ? body.branches : []).entries()) {
+      try {
+        normalizeBranchInput(branch);
+      } catch (branchError) {
+        return res.status(400).json({ error: `Branch ${index + 1}: ${branchError.message}` });
+      }
+    }
 
     if ((await checkPhoneRegistered(phone)).registered) {
       return res.status(409).json({
@@ -8326,14 +8391,29 @@ app.post('/merchant-control/merchants', requireMerchantController, async (req, r
       .eq('id', createdUserId);
     if (managedError) throw managedError;
 
+    // 4. Its other branches, if the team added any. The store is already made,
+    // so a branch that fails is reported rather than undoing the store.
+    let branchWarning = null;
+    const branchList = Array.isArray(body.branches) ? body.branches.slice(0, 50) : [];
+    if (branchList.length && store?.storeId) {
+      if (body.mainBranchName) {
+        await supabase.from('stores').update({ main_branch_name: String(body.mainBranchName).trim().slice(0, 60) || null }).eq('id', store.storeId);
+      }
+      try {
+        await insertBranches(supabase, store.storeId, branchList);
+      } catch (branchError) {
+        branchWarning = `The store was created, but its branches were not saved: ${branchError.message}. Add them under Branches in the store.`;
+      }
+    }
+
     await logAdminAction({
       req,
       user: req.controller,
       action: 'merchant_control.store_created',
-      detail: { merchant_id: createdUserId, store_name: body.storeName, phone },
+      detail: { merchant_id: createdUserId, store_name: body.storeName, phone, branches: branchList.length },
     }).catch(() => {});
 
-    return res.status(201).json({ success: true, merchantId: createdUserId, storeId: store?.storeId || null });
+    return res.status(201).json({ success: true, merchantId: createdUserId, storeId: store?.storeId || null, branchWarning });
   } catch (error) {
     console.error('post /merchant-control/merchants error:', error);
     // Don't leave a half-made account behind (no store yet means nobody uses it).
@@ -11295,6 +11375,7 @@ app.get('/admin/couriers', requireAdmin, async (req, res) => {
 registerBroadcastRoutes(app, requireAdmin);
 registerDeliveryCodeRoutes(app, requireAdmin);
 registerVariantLibraryRoutes(app, { requireAdmin, requireAuth });
+registerStoreBranchRoutes(app, { supabase, requireAuth, requireAdmin });
 
 // POST /admin/discount-codes — create a code.
 // The code itself is generated by the server; admins only configure its rules.

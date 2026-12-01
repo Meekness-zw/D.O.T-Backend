@@ -6,6 +6,7 @@
 import axios from 'axios';
 import { supabaseAdmin } from './supabaseAdminClient.js';
 import { courierPayoutFlags } from './orderPaymentSplit.js';
+import { attachBranchNames } from './storeBranches.js';
 
 /** Send a push notification via Expo Push API. Silently ignores missing or invalid tokens. */
 async function sendExpoPush(
@@ -322,6 +323,7 @@ export async function getAdminOrders(options = {}) {
       o.customer_phone = p?.phone ?? null;
     });
   }
+  await attachBranchNames(supabase, orders);
   return { orders, total: count ?? 0 };
 }
 

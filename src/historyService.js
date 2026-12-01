@@ -8,6 +8,7 @@ import { getProfile, getRoles } from './userService.js';
 import { getWalletBalances } from './walletLedger.js';
 import { computeSubtotalSplit, getPlatformMarkupRate } from './orderPaymentSplit.js';
 import { attachLateCancel } from './lateCancel.js';
+import { attachBranchNames } from './storeBranches.js';
 
 const supabase = supabaseAdmin;
 
@@ -178,6 +179,7 @@ export async function getOrdersForUser(userId, options = {}) {
   // Stores see their own money: items at their own prices (DOT's markup off,
   // no delivery fee), and what they earn from the order.
   if (effectiveRole === 'merchant') {
+    await attachBranchNames(supabase, data || []);
     (data || []).forEach((o) => {
       o.store_amount = storePriceTotal(o.subtotal);
       o.merchant_earnings = computeSubtotalSplit(o.subtotal).merchantEarnings;
