@@ -780,7 +780,7 @@ async function finalizeGroupSiblings(primary, payment) {
         }).catch((err) => console.warn('[OrderGroup] merchant notification failed (non-fatal):', err?.message));
       }
 
-      done.push({ id: sib.id, storeName: store?.store_name || null, total: Number(sib.total_amount || 0) });
+      done.push({ id: sib.id, storeName: store?.store_name || null, total: Number(sib.total_amount || 0), storeAmount: storeOrderAmount(sib.subtotal) });
     } catch (err) {
       console.error('[OrderGroup] failed to finalize partner order', sib.id, err?.message || err);
     }
@@ -903,7 +903,8 @@ export async function finalizeOrderPaymentFromPesepay({ payment, paymentStatus, 
       orderId: updatedOrder.id,
       orderNumber: order.order_number,
       storeName: [store?.store_name, ...siblings.map((s) => s.storeName)].filter(Boolean).join(' + '),
-      totalAmount: Math.round((Number(order.total_amount || 0) + siblings.reduce((t, s) => t + s.total, 0)) * 100) / 100,
+      // What the stores are owed (no delivery fee or DOT markup), as stores see it.
+      totalAmount: Math.round((storeOrderAmount(order.subtotal) + siblings.reduce((t, s) => t + s.storeAmount, 0)) * 100) / 100,
     }).catch(() => {});
 
     return { order: updatedOrder, walletTransaction: merchantTx };
