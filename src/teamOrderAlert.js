@@ -19,9 +19,9 @@ import axios from 'axios';
 
 const EXPO_PUSH_URL = 'https://exp.host/--/api/v2/push/send';
 
-/** Where tapping a team alert goes: the merchant dashboard's team area (stores DOT manages). */
+/** Where tapping a team alert goes: the management site (stores DOT manages). */
 export function teamDashboardUrl() {
-  return String(process.env.DOT_TEAM_DASHBOARD_URL || '').trim() || 'https://merchant.deliveryontime.org/team';
+  return String(process.env.DOT_TEAM_DASHBOARD_URL || '').trim() || 'https://management.deliveryontime.co.zw/team';
 }
 
 /** "+263 77 123 4567" or "0771234567" → "+263771234567". */
