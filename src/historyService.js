@@ -6,7 +6,7 @@
 import { supabaseAdmin } from './supabaseAdminClient.js';
 import { getProfile, getRoles } from './userService.js';
 import { getWalletBalances } from './walletLedger.js';
-import { computeSubtotalSplit, getPlatformMarkupRate } from './orderPaymentSplit.js';
+import { computeSubtotalSplit, storeOrderAmount } from './orderPaymentSplit.js';
 import { attachLateCancel } from './lateCancel.js';
 import { attachBranchNames } from './storeBranches.js';
 
@@ -396,7 +396,7 @@ function orderEarns(o) {
 
 /** The order's items at the store's own prices: the customer subtotal without DOT's markup. */
 function storePriceTotal(subtotal) {
-  return money((Number(subtotal) || 0) / (1 + getPlatformMarkupRate()));
+  return storeOrderAmount(subtotal);
 }
 
 /**

@@ -94,6 +94,15 @@ export function computeCourierDeliveryPayoutUsd(deliveryFee) {
  * remainder of platformCommission, not computed independently, same
  * technique as platformCommission itself).
  */
+/**
+ * What an order is worth to the store: its items at the store's own prices.
+ * The customer's total less the delivery fee and DOT's markup. This is the
+ * amount stores are shown (notifications, order lists), never total_amount.
+ */
+export function storeOrderAmount(subtotal) {
+  return Math.round((Number(subtotal || 0) / (1 + getPlatformMarkupRate())) * 100) / 100;
+}
+
 export function computeSubtotalSplit(subtotal) {
   const sub = Number(subtotal || 0);
   const markup = getPlatformMarkupRate();

@@ -138,6 +138,7 @@ import {
   applyPlatformMarkup,
   courierPayoutsEnabled,
   reverseMerchantEarningsForOrder,
+  storeOrderAmount,
 } from './orderPaymentSplit.js';
 import { createInternalCourier } from './internalCourierService.js';
 import {
@@ -7935,7 +7936,7 @@ async function createOrderHandler(req, res) {
         await insertUserNotification(supabase, {
           userId: store.merchant_id,
           title: 'New order received',
-          message: [itemCount === 1 ? 'Order {number} — 1 item — ${amount}' : 'Order {number} — {count} items — ${amount}', { number: orderNumber, count: itemCount, amount: totalAmount.toFixed(2) }],
+          message: [itemCount === 1 ? 'Order {number} — 1 item — ${amount}' : 'Order {number} — {count} items — ${amount}', { number: orderNumber, count: itemCount, amount: storeOrderAmount(order.subtotal ?? subtotal).toFixed(2) }],
           type: 'order',
           referenceId: order.id,
           audience: 'merchant',

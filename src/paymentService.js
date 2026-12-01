@@ -3,7 +3,7 @@ import https from 'https';
 import CryptoJS from 'crypto-js';
 import { getPesepayConfig } from './pesepayConfig.js';
 import { supabaseAdmin } from './supabaseAdminClient.js';
-import { computeSubtotalSplit, recordMerchantEarningsForOrderPayment } from './orderPaymentSplit.js';
+import { computeSubtotalSplit, recordMerchantEarningsForOrderPayment, storeOrderAmount } from './orderPaymentSplit.js';
 import { insertUserNotification } from './orderNotifications.js';
 import { alertDotTeamNewOrder } from './teamOrderAlert.js';
 import { getWalletBalance } from './walletLedger.js';
@@ -772,7 +772,7 @@ async function finalizeGroupSiblings(primary, payment) {
         await insertUserNotification(supabase, {
           userId: store.merchant_id,
           title: 'Payment confirmed — start preparing',
-          message: ['{order} payment received (${amount}). The order is waiting for your confirmation.', { order: numLabel, amount: Number(sib.total_amount || 0).toFixed(2) }],
+          message: ['{order} payment received (${amount}). The order is waiting for your confirmation.', { order: numLabel, amount: storeOrderAmount(sib.subtotal).toFixed(2) }],
           type: 'order',
           referenceId: sib.id,
           audience: 'merchant',
@@ -884,7 +884,7 @@ export async function finalizeOrderPaymentFromPesepay({ payment, paymentStatus, 
         await insertUserNotification(supabase, {
           userId: store.merchant_id,
           title: 'Payment confirmed — start preparing',
-          message: ['{order} payment received (${amount}). The order is waiting for your confirmation.', { order: numLabel, amount: Number(order.total_amount || 0).toFixed(2) }],
+          message: ['{order} payment received (${amount}). The order is waiting for your confirmation.', { order: numLabel, amount: storeOrderAmount(order.subtotal).toFixed(2) }],
           type: 'order',
           referenceId: updatedOrder.id,
           audience: 'merchant',
