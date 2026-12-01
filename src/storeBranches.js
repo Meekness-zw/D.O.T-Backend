@@ -23,6 +23,11 @@ import { logAdminAction } from './adminAuth.js';
 const BRANCH_FIELDS =
   'id, store_id, name, address_line1, city, latitude, longitude, phone, is_open, is_active, operating_hours, delivery_radius_km, created_at';
 
+// Payout details are private: only the store's own login and the admin
+// dashboard see them, never the public store list.
+const PAYOUT_FIELDS = 'payout_method_type, payout_provider, payout_provider_code, payout_account_number, payout_account_name';
+const BRANCH_FIELDS_PRIVATE = `${BRANCH_FIELDS}, ${PAYOUT_FIELDS}`;
+
 const NAME_MAX = 60;
 
 export class BranchError extends Error {
@@ -171,6 +176,9 @@ export function normalizeBranchInput(body = {}, { partial = false } = {}) {
     const oh = body.operating_hours;
     out.operating_hours = oh && typeof oh === 'object' && Object.keys(oh).some((k) => k !== 'timezone') ? oh : null;
   }
+  if (has('payout_account_number') || has('payout_provider') || has('payout_method_type')) {
+    Object.assign(out, normalizeBranchPayout(body));
+  }
   if (has('delivery_radius_km')) {
     const raw = body.delivery_radius_km;
     if (raw === '' || raw == null) {
@@ -184,11 +192,84 @@ export function normalizeBranchInput(body = {}, { partial = false } = {}) {
   return out;
 }
 
+/**
+ * A branch's own payout account. An empty account number clears it (the
+ * branch is then paid with the store's own account).
+ */
+export function normalizeBranchPayout(body = {}) {
+  const accountNumber = cleanText(body.payout_account_number, 40);
+  if (!accountNumber) {
+    return {
+      payout_method_type: null,
+      payout_provider: null,
+      payout_provider_code: null,
+      payout_account_number: null,
+      payout_account_name: null,
+    };
+  }
+  const methodType = body.payout_method_type === 'bank' ? 'bank' : 'mobile_money';
+  const provider = cleanText(body.payout_provider, 80);
+  const accountName = cleanText(body.payout_account_name, 120);
+  if (!provider) {
+    throw new BranchError(methodType === 'bank' ? "Enter the branch's bank." : "Choose the branch's mobile money wallet, e.g. EcoCash.");
+  }
+  if (!accountName) throw new BranchError('Enter the name on the branch payout account.');
+  return {
+    payout_method_type: methodType,
+    payout_provider: methodType === 'bank' ? provider : provider.toLowerCase(),
+    payout_provider_code: methodType === 'bank' ? cleanText(body.payout_provider_code, 60) : null,
+    payout_account_number: accountNumber,
+    payout_account_name: accountName,
+  };
+}
+
+/** A branch's payout account as a withdrawal destination, or null. */
+export function branchPayoutDestination(branch) {
+  if (!branch?.payout_account_number) return null;
+  return {
+    kind: 'branch',
+    branchId: branch.id,
+    branchName: branch.name,
+    methodType: branch.payout_method_type,
+    provider: branch.payout_provider,
+    providerCode: branch.payout_provider_code,
+    accountNumber: branch.payout_account_number,
+    accountName: branch.payout_account_name,
+  };
+}
+
+/** One branch (with its payout account) if it belongs to this merchant's store. */
+export async function loadMerchantBranch(supabase, merchantId, branchId) {
+  const { data, error } = await supabase
+    .from('store_branches')
+    .select(`${BRANCH_FIELDS_PRIVATE}, stores!inner ( merchant_id )`)
+    .eq('id', branchId)
+    .maybeSingle();
+  if (error || !data || data.stores?.merchant_id !== merchantId) return null;
+  return data;
+}
+
+/** The merchant's branches that have their own payout account. */
+export async function loadMerchantBranchPayouts(supabase, merchantId) {
+  const { data: stores } = await supabase.from('stores').select('id').eq('merchant_id', merchantId);
+  const ids = (stores || []).map((s) => s.id);
+  if (!ids.length) return [];
+  const { data, error } = await supabase
+    .from('store_branches')
+    .select(BRANCH_FIELDS_PRIVATE)
+    .in('store_id', ids)
+    .eq('is_active', true)
+    .not('payout_account_number', 'is', null)
+    .order('created_at', { ascending: true });
+  if (error) return [];
+  return data || [];
+}
+
 /** Add branches to a store (used when the DOT team creates a store). */
 export async function insertBranches(supabase, storeId, list) {
   const rows = (list || []).map((b) => ({ ...normalizeBranchInput(b), store_id: storeId }));
   if (!rows.length) return [];
-  const { data, error } = await supabase.from('store_branches').insert(rows).select(BRANCH_FIELDS);
+  const { data, error } = await supabase.from('store_branches').insert(rows).select(BRANCH_FIELDS_PRIVATE);
   if (error) {
     if (isMissingBranchTable(error)) throw new BranchError('Branches are not set up on the server yet.', 503);
     throw error;
@@ -207,7 +288,7 @@ async function branchesView(supabase, storeId) {
   const mainName = await loadMainBranchName(supabase, storeId);
   const { data, error } = await supabase
     .from('store_branches')
-    .select(BRANCH_FIELDS)
+    .select(BRANCH_FIELDS_PRIVATE)
     .eq('store_id', storeId)
     .order('created_at', { ascending: true });
   if (error) {
@@ -238,6 +319,21 @@ export function registerStoreBranchRoutes(app, { supabase, requireAuth, requireA
       throw new BranchError('Your role cannot change store branches', 403);
     }
   };
+  // Only the merchant themselves and full admins change where a branch is paid
+  // (as with the store's own payout account, see merchantControl.js: a DOT
+  // account working inside a store may not).
+  const payoutAllowed = (req, isAdmin) =>
+    isAdmin ? (req.dashboardRole || 'admin') === 'admin' : !req.actingStaffId;
+  const payoutVisible = (req, isAdmin) => !isAdmin || (req.dashboardRole || 'admin') === 'admin' || req.dashboardRole === 'accountant';
+  const PAYOUT_KEYS = PAYOUT_FIELDS.split(', ');
+  const withoutPayout = (row) => {
+    if (!row) return row;
+    const copy = { ...row };
+    PAYOUT_KEYS.forEach((k) => delete copy[k]);
+    return copy;
+  };
+  const visible = (req, isAdmin, row) => (payoutVisible(req, isAdmin) ? row : withoutPayout(row));
+  const bodyFor = (req, isAdmin) => (payoutAllowed(req, isAdmin) ? req.body || {} : withoutPayout(req.body || {}));
   const audit = (req, action, detail) =>
     logAdminAction({ req, user: req.adminUser || { role: req.dashboardRole }, action, detail }).catch(() => {});
 
@@ -250,7 +346,12 @@ export function registerStoreBranchRoutes(app, { supabase, requireAuth, requireA
     app.get(`${base}/branches`, guard, async (req, res) => {
       try {
         if (!isAdmin) await check(req, req.params.storeId);
-        return res.json(await branchesView(supabase, req.params.storeId));
+        const view = await branchesView(supabase, req.params.storeId);
+        return res.json({
+          ...view,
+          branches: view.branches.map((b) => visible(req, isAdmin, b)),
+          payout_editable: payoutAllowed(req, isAdmin),
+        });
       } catch (error) {
         return sendError(res, error, `get ${base}/branches`);
       }
@@ -259,9 +360,9 @@ export function registerStoreBranchRoutes(app, { supabase, requireAuth, requireA
     app.post(`${base}/branches`, guard, async (req, res) => {
       try {
         await check(req, req.params.storeId);
-        const [branch] = await insertBranches(supabase, req.params.storeId, [req.body || {}]);
+        const [branch] = await insertBranches(supabase, req.params.storeId, [bodyFor(req, isAdmin)]);
         if (isAdmin) await audit(req, 'store.branch.create', { store_id: req.params.storeId, branch_id: branch.id, name: branch.name });
-        return res.status(201).json({ branch });
+        return res.status(201).json({ branch: visible(req, isAdmin, branch) });
       } catch (error) {
         return sendError(res, error, `post ${base}/branches`);
       }
@@ -270,18 +371,18 @@ export function registerStoreBranchRoutes(app, { supabase, requireAuth, requireA
     app.patch(`${base}/branches/:branchId`, guard, async (req, res) => {
       try {
         await check(req, req.params.storeId);
-        const update = { ...normalizeBranchInput(req.body || {}, { partial: true }), updated_at: new Date().toISOString() };
+        const update = { ...normalizeBranchInput(bodyFor(req, isAdmin), { partial: true }), updated_at: new Date().toISOString() };
         const { data, error } = await supabase
           .from('store_branches')
           .update(update)
           .eq('id', req.params.branchId)
           .eq('store_id', req.params.storeId)
-          .select(BRANCH_FIELDS)
+          .select(BRANCH_FIELDS_PRIVATE)
           .maybeSingle();
         if (error) throw error;
         if (!data) throw new BranchError('Branch not found', 404);
         if (isAdmin) await audit(req, 'store.branch.update', { store_id: req.params.storeId, branch_id: data.id, fields: Object.keys(update) });
-        return res.json({ branch: data });
+        return res.json({ branch: visible(req, isAdmin, data) });
       } catch (error) {
         return sendError(res, error, `patch ${base}/branches/:id`);
       }

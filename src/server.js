@@ -191,7 +191,7 @@ import { collapseGroupJobs, courierGroupStops, groupPayableTotal, groupReadyForC
 import { registerBroadcastRoutes } from './broadcastRoutes.js';
 import { registerDeliveryCodeRoutes } from './deliveryCodeRoutes.js';
 import { registerVariantLibraryRoutes, resolveLinkedGroups } from './variantLibrary.js';
-import { registerStoreBranchRoutes, loadBranchesByStore, chooseBranch, loadMainBranchName, insertBranches, normalizeBranchInput, attachBranchNames } from './storeBranches.js';
+import { registerStoreBranchRoutes, loadBranchesByStore, chooseBranch, loadMainBranchName, insertBranches, normalizeBranchInput, attachBranchNames, loadMerchantBranchPayouts, branchPayoutDestination } from './storeBranches.js';
 import { rateLimit, ipKeyGenerator } from 'express-rate-limit';
 
 const app = express();
@@ -2242,6 +2242,25 @@ app.get('/merchant/payout-method', requireAuth, async (req, res) => {
       error: 'Failed to load payout method',
       details: error.message || 'Please try again later',
     });
+  }
+});
+
+// GET /merchant/payout-accounts — where a withdrawal can go: the store's own
+// payout account, and each branch that has its own account.
+app.get('/merchant/payout-accounts', requireAuth, async (req, res) => {
+  try {
+    if (!supabase) throw new Error('Server not configured');
+    const [main, branches] = await Promise.all([
+      payoutDestinationFor(supabase, req.userId, 'merchant'),
+      loadMerchantBranchPayouts(supabase, req.userId),
+    ]);
+    return res.json({
+      main: main?.kind === 'merchant' ? main : null,
+      branches: branches.map(branchPayoutDestination).filter(Boolean),
+    });
+  } catch (error) {
+    console.error('get /merchant/payout-accounts error:', error);
+    return res.status(500).json({ error: 'Failed to load payout accounts', details: error.message });
   }
 });
 
@@ -8394,7 +8413,10 @@ app.post('/merchant-control/merchants', requireMerchantController, async (req, r
     // 4. Its other branches, if the team added any. The store is already made,
     // so a branch that fails is reported rather than undoing the store.
     let branchWarning = null;
-    const branchList = Array.isArray(body.branches) ? body.branches.slice(0, 50) : [];
+    // Payout accounts stay with the merchant (see merchantControl.js), so none are taken here.
+    const branchList = Array.isArray(body.branches)
+      ? body.branches.slice(0, 50).map(({ payout_method_type, payout_provider, payout_provider_code, payout_account_number, payout_account_name, ...rest }) => rest)
+      : [];
     if (branchList.length && store?.storeId) {
       if (body.mainBranchName) {
         await supabase.from('stores').update({ main_branch_name: String(body.mainBranchName).trim().slice(0, 60) || null }).eq('id', store.storeId);
@@ -8922,6 +8944,7 @@ app.post('/wallet/withdraw', requireAuth, async (req, res) => {
   try {
     if (!supabase) throw new Error('Server not configured');
     const { amount, role } = req.body || {};
+    const branchId = role === 'merchant' && req.body?.branchId ? String(req.body.branchId) : null;
     const validRoles = ['merchant', 'courier'];
     const requestedRole = validRoles.includes(role) ? role : null;
     if (!requestedRole) {
@@ -8954,7 +8977,7 @@ app.post('/wallet/withdraw', requireAuth, async (req, res) => {
     }
 
     // Staff can only pay a request that says where the money goes.
-    const destination = await payoutDestinationFor(supabase, req.userId, requestedRole);
+    const destination = await payoutDestinationFor(supabase, req.userId, requestedRole, branchId);
     if (!destination || destination.kind === 'blocked') {
       return res.status(400).json({
         error: 'No payout account',
@@ -8985,7 +9008,7 @@ app.post('/wallet/withdraw', requireAuth, async (req, res) => {
 
     const { data: request, error: requestError } = await supabase
       .from('withdrawal_requests')
-      .insert({ user_id: req.userId, role: requestedRole, amount: amt, status: 'pending' })
+      .insert({ user_id: req.userId, role: requestedRole, amount: amt, status: 'pending', ...(branchId ? { branch_id: branchId } : {}) })
       .select('*')
       .single();
     if (requestError) throw new Error(requestError.message || 'Failed to create withdrawal request');
@@ -11586,13 +11609,13 @@ app.get('/admin/withdrawals', requireAdmin, async (req, res) => {
     const requests = data || [];
     const destinations = new Map();
     await Promise.all(
-      [...new Set(requests.filter((r) => ['pending', 'approved'].includes(r.status)).map((r) => `${r.user_id}:${r.role}`))]
+      [...new Set(requests.filter((r) => ['pending', 'approved'].includes(r.status)).map((r) => `${r.user_id}:${r.role}:${r.branch_id || ''}`))]
         .map(async (key) => {
-          const [userId, role] = key.split(':');
-          destinations.set(key, await payoutDestinationFor(supabase, userId, role));
+          const [userId, role, branchId] = key.split(':');
+          destinations.set(key, await payoutDestinationFor(supabase, userId, role, branchId || null));
         }),
     );
-    for (const r of requests) r.payout_destination = destinations.get(`${r.user_id}:${r.role}`) || null;
+    for (const r of requests) r.payout_destination = destinations.get(`${r.user_id}:${r.role}:${r.branch_id || ''}`) || null;
 
     return res.json({ requests });
   } catch (error) {

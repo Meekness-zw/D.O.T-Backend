@@ -89,3 +89,32 @@ test('a branch needs a name, an address and a map location', () => {
 test('an edit only touches the fields sent', () => {
   assert.deepEqual(normalizeBranchInput({ is_open: false }, { partial: true }), { is_open: false });
 });
+
+test('a branch payout account: EcoCash, bank, cleared, and incomplete', async () => {
+  const { normalizeBranchPayout, normalizeBranchInput, branchPayoutDestination, BranchError } = await import('../src/storeBranches.js');
+  const eco = normalizeBranchPayout({ payout_provider: 'EcoCash', payout_account_number: ' 0772222222 ', payout_account_name: 'Jo W' });
+  assert.equal(eco.payout_method_type, 'mobile_money');
+  assert.equal(eco.payout_provider, 'ecocash');
+  assert.equal(eco.payout_account_number, '0772222222');
+  assert.equal(eco.payout_provider_code, null);
+
+  const bank = normalizeBranchPayout({ payout_method_type: 'bank', payout_provider: 'CBZ', payout_provider_code: 'Westgate', payout_account_number: '123', payout_account_name: 'Three By Jo' });
+  assert.equal(bank.payout_provider, 'CBZ');
+  assert.equal(bank.payout_provider_code, 'Westgate');
+
+  const cleared = normalizeBranchPayout({ payout_account_number: '' });
+  assert.equal(cleared.payout_account_number, null);
+  assert.equal(cleared.payout_provider, null);
+
+  assert.throws(() => normalizeBranchPayout({ payout_account_number: '077' , payout_account_name: 'x' }), BranchError);
+  assert.throws(() => normalizeBranchPayout({ payout_provider: 'ecocash', payout_account_number: '077' }), BranchError);
+
+  // Edits without payout fields leave the account alone.
+  assert.equal('payout_account_number' in normalizeBranchInput({ is_open: false }, { partial: true }), false);
+
+  assert.equal(branchPayoutDestination({ id: 'b1', name: 'Westgate' }), null);
+  const dest = branchPayoutDestination({ id: 'b1', name: 'Westgate', ...eco });
+  assert.equal(dest.kind, 'branch');
+  assert.equal(dest.branchName, 'Westgate');
+  assert.equal(dest.accountNumber, '0772222222');
+});
