@@ -68,49 +68,57 @@ export function validateBroadcast(body) {
   return { title, message, audience };
 }
 
+/**
+ * Send one announcement now: the in-app list for every matching account, and a
+ * push to every phone. Used by "Send now" and by scheduled notifications.
+ */
+export async function sendBroadcast({ title, message, audience }) {
+  const ids = await allIds(AUDIENCE_TABLE[audience]);
+  if (!ids.length) return { sent: 0, pushed: 0, phones: 0, audience };
+
+  // In-app notification list.
+  const data = { audience };
+  for (let i = 0; i < ids.length; i += 500) {
+    const rows = ids.slice(i, i + 500).map((userId) => ({ user_id: userId, title, message, type: 'announcement', data }));
+    const { error } = await supabase.from('notifications').insert(rows);
+    if (error) console.error('[broadcast] notification insert error:', error.message);
+  }
+
+  // Phone banner.
+  const tokens = await pushTokens(ids, audience);
+  let pushed = 0;
+  for (let i = 0; i < tokens.length; i += EXPO_BATCH) {
+    const batch = tokens.slice(i, i + EXPO_BATCH).map((to) => ({
+      to,
+      title,
+      body: message,
+      sound: 'default',
+      priority: 'high',
+      channelId: 'default',
+      data: { type: 'announcement', audience },
+    }));
+    try {
+      const { data: result } = await axios.post('https://exp.host/--/api/v2/push/send', batch, {
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        timeout: 15000,
+      });
+      const tickets = Array.isArray(result?.data) ? result.data : [];
+      pushed += tickets.length ? tickets.filter((t) => t?.status === 'ok').length : batch.length;
+    } catch (err) {
+      console.warn('[broadcast] push batch failed:', err?.message);
+    }
+  }
+
+  return { sent: ids.length, pushed, phones: tokens.length, audience };
+}
+
 export function registerBroadcastRoutes(app, requireAdmin) {
   app.post('/admin/broadcast', requireAdmin, async (req, res) => {
     const input = validateBroadcast(req.body);
     if (input.error) return res.status(400).json({ error: input.error });
     const { title, message, audience } = input;
     try {
-      const ids = await allIds(AUDIENCE_TABLE[audience]);
-      if (!ids.length) return res.json({ sent: 0, pushed: 0, audience });
-
-      // In-app notification list.
-      const data = { audience };
-      for (let i = 0; i < ids.length; i += 500) {
-        const rows = ids.slice(i, i + 500).map((userId) => ({ user_id: userId, title, message, type: 'announcement', data }));
-        const { error } = await supabase.from('notifications').insert(rows);
-        if (error) console.error('[broadcast] notification insert error:', error.message);
-      }
-
-      // Phone banner.
-      const tokens = await pushTokens(ids, audience);
-      let pushed = 0;
-      for (let i = 0; i < tokens.length; i += EXPO_BATCH) {
-        const batch = tokens.slice(i, i + EXPO_BATCH).map((to) => ({
-          to,
-          title,
-          body: message,
-          sound: 'default',
-          priority: 'high',
-          channelId: 'default',
-          data: { type: 'announcement', audience },
-        }));
-        try {
-          const { data: result } = await axios.post('https://exp.host/--/api/v2/push/send', batch, {
-            headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-            timeout: 15000,
-          });
-          const tickets = Array.isArray(result?.data) ? result.data : [];
-          pushed += tickets.length ? tickets.filter((t) => t?.status === 'ok').length : batch.length;
-        } catch (err) {
-          console.warn('[broadcast] push batch failed:', err?.message);
-        }
-      }
-
-      const summary = { sent: ids.length, pushed, phones: tokens.length, audience };
+      const summary = await sendBroadcast({ title, message, audience });
       await logAdminAction({
         req,
         user: req.adminUser || { role: req.dashboardRole },

@@ -190,6 +190,7 @@ import { alertDotTeam } from './teamOrderAlert.js';
 import { PartnerError, adminPartnerView, setStorePartners, customerPartnerStores, arePartnerStores, extraStopFeeUsd } from './storePartners.js';
 import { collapseGroupJobs, courierGroupStops, groupPayableTotal, groupReadyForCouriers } from './orderGroups.js';
 import { registerBroadcastRoutes } from './broadcastRoutes.js';
+import { registerScheduledNotificationRoutes, startScheduledNotifications } from './scheduledNotifications.js';
 import { registerDeliveryCodeRoutes } from './deliveryCodeRoutes.js';
 import { registerVariantLibraryRoutes, resolveLinkedGroups } from './variantLibrary.js';
 import { registerStoreBranchRoutes, loadBranchesByStore, chooseBranch, loadMainBranchName, insertBranches, normalizeBranchInput, attachBranchNames, loadMerchantBranchPayouts, branchPayoutDestination } from './storeBranches.js';
@@ -1362,6 +1363,7 @@ function dashboardRoleCanAccess(role, method, path) {
     if (path.startsWith('/admin/discount-codes')) return true;
     // Deals and news go out to app users from the Notifications page.
     if (path === '/admin/broadcast' || path === '/admin/broadcasts') return true;
+    if (path === '/admin/scheduled-notifications' || path.startsWith('/admin/scheduled-notifications/')) return true;
     if (path.startsWith('/admin/products/') || /^\/admin\/stores\/[^/]+\/products(?:\/upload-image)?$/.test(path)) {
       return true;
     }
@@ -11412,6 +11414,7 @@ app.get('/admin/couriers', requireAdmin, async (req, res) => {
 });
 
 registerBroadcastRoutes(app, requireAdmin);
+registerScheduledNotificationRoutes(app, requireAdmin);
 registerDeliveryCodeRoutes(app, requireAdmin);
 registerVariantLibraryRoutes(app, { requireAdmin, requireAuth });
 registerStoreBranchRoutes(app, { supabase, requireAuth, requireAdmin });
@@ -14427,6 +14430,8 @@ async function expireUnmatchedCourierJobs() {
 
 app.listen(PORT, () => {
   console.log('✅ DOT Backend API started successfully');
+  // Scheduled notifications from the admin dashboard go out once a minute.
+  startScheduledNotifications();
   console.log(`📍 Server: http://localhost:${PORT}`);
   console.log(`🌍 Environment: ${NODE_ENV}`);
   const twilioStatus = twilioConfigStatus();

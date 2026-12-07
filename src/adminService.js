@@ -3,6 +3,7 @@
  * Uses supabaseAdmin; call only from admin-protected routes.
  */
 
+import { getStoreOrderEligibility } from './storeHours.js';
 import axios from 'axios';
 import { supabaseAdmin } from './supabaseAdminClient.js';
 import { courierPayoutFlags } from './orderPaymentSplit.js';
@@ -639,12 +640,19 @@ export async function getAdminStores(options = {}) {
 
   const { data, error, count } = await supabase
     .from('stores')
-    .select('id, store_name, merchant_id, city, is_active, rating, total_reviews, created_at', { count: 'exact' })
+    .select('id, store_name, merchant_id, city, is_active, is_open, operating_hours, rating, total_reviews, created_at', { count: 'exact' })
     .order('created_at', { ascending: false })
     .range(offset, offset + limit - 1);
 
   if (error) throw new Error(error.message || 'Failed to fetch stores');
-  return { stores: data || [], total: count ?? 0 };
+  // Whether each store takes orders right now: its open/closed switch and its
+  // opening hours together, the same check checkout uses.
+  const now = new Date();
+  const stores = (data || []).map(({ operating_hours, ...store }) => {
+    const eligibility = getStoreOrderEligibility({ ...store, operating_hours }, now);
+    return { ...store, accepting_now: eligibility.accepting, closed_reason: eligibility.reason || null };
+  });
+  return { stores, total: count ?? 0 };
 }
 
 export async function getAdminMerchants(options = {}) {
