@@ -3,6 +3,7 @@ import { beforeEach, mock, test } from 'node:test';
 
 const pushes = [];
 let profiles = [];
+let devices = [];
 let onlineCouriers = 2;
 let tickets = null;
 
@@ -10,13 +11,27 @@ const fakeSupabase = {
   from(table) {
     const q = {
       _in: null,
+      _col: null,
+      _or: null,
+      _delete: false,
       select() { return q; },
+      delete() { q._delete = true; return q; },
       eq() { return q; },
-      in(_col, values) { q._in = values; return q; },
-      then(resolve) {
+      in(col, values) { q._col = col; q._in = values; return q; },
+      or(filter) { q._or = filter; return q; },
+      then(resolve, reject) {
         if (table === 'couriers') return resolve({ count: onlineCouriers, error: null });
         if (table === 'user_profiles') {
-          return resolve({ data: profiles.filter((p) => q._in.includes(p.phone)), error: null });
+          if (q._or) {
+            // phone.ilike.*7*7*1… → a regex over the stored number
+            const res = q._or.split(',').map((f) => new RegExp(f.replace('phone.ilike.', '').replace(/\*/g, '.*') + '$'));
+            return resolve({ data: profiles.filter((p) => res.some((r) => r.test(p.phone || ''))), error: null });
+          }
+          return resolve({ data: profiles.filter((p) => q._in.includes(p[q._col])), error: null });
+        }
+        if (table === 'user_push_tokens') {
+          if (q._delete) { devices = devices.filter((d) => !q._in.includes(d.token)); return resolve({ error: null }); }
+          return resolve({ data: devices.filter((d) => q._in.includes(d.user_id)), error: null });
         }
         return resolve({ data: [], error: null });
       },
@@ -41,6 +56,8 @@ beforeEach(() => {
   tickets = null;
   onlineCouriers = 2;
   process.env.DOT_ORDER_ALERT_PHONES = '0771 234 567';
+  process.env.DOT_ORDER_ALERT_EMAILS = '';
+  devices = [];
   profiles = [
     { id: 'team', phone: '+263771234567', push_token: 'ExponentPushToken[team]' },
     { id: 'someone-else', phone: '+263779999999', push_token: 'ExponentPushToken[other]' },
@@ -103,4 +120,39 @@ test('a rejected Expo ticket is counted as failed, and never throws', async () =
 
 test('amount is left out when unknown', () => {
   assert.equal(newOrderText({ orderNumber: '9', storeName: 'Spar' }).body, 'Spar. Paid, waiting for the store to accept.');
+});
+
+test('every phone the team account is signed in on gets the alert', async () => {
+  devices = [
+    { user_id: 'team', token: 'ExponentPushToken[team]' },
+    { user_id: 'team', token: 'ExponentPushToken[team-second-phone]' },
+    { user_id: 'someone-else', token: 'ExponentPushToken[not-team]' },
+  ];
+  const r = await alertDotTeamNewOrder(fakeSupabase, { orderId: 'multi', orderNumber: '11' });
+  assert.deepEqual(r, { sent: 2, failed: 0 });
+  assert.deepEqual(pushes[0].payload.map((m) => m.to).sort(), ['ExponentPushToken[team-second-phone]', 'ExponentPushToken[team]']);
+});
+
+test('a team number saved with spaces on the account is still found', async () => {
+  profiles[0].phone = '+263 77 123 4567';
+  const r = await alertDotTeamNewOrder(fakeSupabase, { orderId: 'spaced', orderNumber: '12' });
+  assert.deepEqual(r, { sent: 1, failed: 0 });
+  assert.equal(pushes[0].payload[0].to, 'ExponentPushToken[team]');
+});
+
+test('team accounts can be listed by email too', async () => {
+  process.env.DOT_ORDER_ALERT_PHONES = '';
+  process.env.DOT_ORDER_ALERT_EMAILS = 'Ops@DOT.test';
+  profiles.push({ id: 'ops', phone: null, email: 'ops@dot.test', push_token: 'ExponentPushToken[ops]' });
+  const r = await alertDotTeamNewOrder(fakeSupabase, { orderId: 'email', orderNumber: '13' });
+  assert.deepEqual(r, { sent: 1, failed: 0 });
+  assert.equal(pushes[0].payload[0].to, 'ExponentPushToken[ops]');
+});
+
+test('a phone that no longer has the app is forgotten', async () => {
+  devices = [{ user_id: 'team', token: 'ExponentPushToken[gone]' }];
+  profiles[0].push_token = null;
+  tickets = [{ status: 'error', message: 'gone', details: { error: 'DeviceNotRegistered' } }];
+  await alertDotTeamNewOrder(fakeSupabase, { orderId: 'gone', orderNumber: '14' });
+  assert.equal(devices.length, 0);
 });

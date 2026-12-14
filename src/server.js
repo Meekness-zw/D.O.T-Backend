@@ -186,11 +186,12 @@ import { createRequireApprovedCourier } from './courierApproval.js';
 import { createRequireApprovedMerchant } from './merchantApproval.js';
 import * as quickbooksService from './quickbooksService.js';
 import { getUserLanguage, getUserLanguages, render, saveUserLanguage } from './i18n.js';
-import { alertDotTeam } from './teamOrderAlert.js';
+import { alertDotTeam, registerTeamAlertRoutes, setTeamAlertSupabase } from './teamOrderAlert.js';
 import { PartnerError, adminPartnerView, setStorePartners, customerPartnerStores, arePartnerStores, extraStopFeeUsd } from './storePartners.js';
 import { collapseGroupJobs, courierGroupStops, groupPayableTotal, groupReadyForCouriers } from './orderGroups.js';
 import { registerBroadcastRoutes } from './broadcastRoutes.js';
 import { registerScheduledNotificationRoutes, startScheduledNotifications } from './scheduledNotifications.js';
+import { registerPlatformSettingsRoutes, startPlatformSettings, refreshPlatformClosure } from './platformSettings.js';
 import { registerDeliveryCodeRoutes } from './deliveryCodeRoutes.js';
 import { registerVariantLibraryRoutes, resolveLinkedGroups } from './variantLibrary.js';
 import { registerStoreBranchRoutes, loadBranchesByStore, chooseBranch, loadMainBranchName, insertBranches, normalizeBranchInput, attachBranchNames, loadMerchantBranchPayouts, branchPayoutDestination } from './storeBranches.js';
@@ -5018,6 +5019,14 @@ app.put('/users/me/push-token', requireAuth, async (req, res) => {
       .update({ push_token: token, push_role: role })
       .eq('id', req.userId);
     if (error) throw new Error(error.message || 'Failed to save push token');
+    // Every phone the account is signed in on (one row per phone), so a second
+    // phone does not silently take the first one's alerts away.
+    const { error: deviceError } = await supabase
+      .from('user_push_tokens')
+      .upsert({ token, user_id: req.userId, role, updated_at: new Date().toISOString() });
+    if (deviceError && !/PGRST205|42P01/.test(`${deviceError.code} ${deviceError.message}`)) {
+      console.warn('push device save failed:', deviceError.message);
+    }
     return res.json({ success: true });
   } catch (error) {
     console.error('PUT /users/me/push-token error:', error);
@@ -5030,6 +5039,32 @@ app.delete('/users/me/push-token', requireAuth, async (req, res) => {
   try {
     if (!supabase) throw new Error('Server not configured');
     await supabase.from('couriers').update({ is_online: false }).eq('id', req.userId);
+    // The app names the phone signing out: only that phone stops getting
+    // pushes, and the account's other phones keep theirs. Older apps send no
+    // token, so every phone is cleared, as before.
+    const token = String(req.query?.token || req.body?.token || '').trim() || null;
+    if (token) {
+      await supabase.from('user_push_tokens').delete().eq('token', token).eq('user_id', req.userId).then(() => {}, () => {});
+      const { data: others } = await supabase
+        .from('user_push_tokens')
+        .select('token, role')
+        .eq('user_id', req.userId)
+        .order('updated_at', { ascending: false })
+        .limit(1)
+        .then((r) => r, () => ({ data: [] }));
+      const { data: profile } = await supabase.from('user_profiles').select('push_token').eq('id', req.userId).maybeSingle();
+      if (profile?.push_token === token) {
+        // Hand the account's "latest phone" slot to another phone still signed in.
+        const next = others?.[0] || null;
+        const { error } = await supabase
+          .from('user_profiles')
+          .update({ push_token: next?.token || null, push_role: next?.role || null })
+          .eq('id', req.userId);
+        if (error) throw error;
+      }
+      return res.json({ success: true });
+    }
+    await supabase.from('user_push_tokens').delete().eq('user_id', req.userId).then(() => {}, () => {});
     const { error } = await supabase
       .from('user_profiles')
       .update({ push_token: null, push_role: null })
@@ -7577,6 +7612,9 @@ async function createOrderHandler(req, res) {
         details: 'Store not found',
       });
     }
+
+    // "Close all stores" from the admin dashboard (re-read at most every 15 s).
+    await refreshPlatformClosure().catch(() => {});
 
     // A store with branches: the order goes to the nearest branch that is open
     // and delivers to the customer (chosen below, once the address is known).
@@ -11415,6 +11453,9 @@ app.get('/admin/couriers', requireAdmin, async (req, res) => {
 
 registerBroadcastRoutes(app, requireAdmin);
 registerScheduledNotificationRoutes(app, requireAdmin);
+registerPlatformSettingsRoutes(app, requireAdmin);
+setTeamAlertSupabase(supabase);
+registerTeamAlertRoutes(app, requireAdmin);
 registerDeliveryCodeRoutes(app, requireAdmin);
 registerVariantLibraryRoutes(app, { requireAdmin, requireAuth });
 registerStoreBranchRoutes(app, { supabase, requireAuth, requireAdmin });
@@ -14432,6 +14473,8 @@ app.listen(PORT, () => {
   console.log('✅ DOT Backend API started successfully');
   // Scheduled notifications from the admin dashboard go out once a minute.
   startScheduledNotifications();
+  // "Close all stores" (admin dashboard), kept in step across servers.
+  startPlatformSettings();
   console.log(`📍 Server: http://localhost:${PORT}`);
   console.log(`🌍 Environment: ${NODE_ENV}`);
   const twilioStatus = twilioConfigStatus();

@@ -2,11 +2,12 @@
  * Alerts the DOT team about orders with a push notification (a popup on the
  * phone, with sound) instead of an SMS, which was not always arriving.
  *
- * Who gets it: every DOT app account whose phone number is listed in
+ * Who gets it: every DOT app account whose phone number or email is listed in
  *   DOT_ORDER_ALERT_PHONES   e.g. "+263771234567" (comma-separate several)
- * on the server (Render → Environment). That account must be signed in to the
- * DOT app on its phone with notifications allowed, so the app has saved a push
- * token. The alert pops up whichever role the account is signed in as.
+ *   DOT_ORDER_ALERT_EMAILS   e.g. "ops@deliveryontime.org" (optional)
+ * on the server (Render → Environment), on every phone that account is signed
+ * in to the DOT app on with notifications allowed. The alert pops up whichever
+ * role the account is signed in as.
  *
  * When:
  *  - a customer's order is placed and paid          (alertDotTeamNewOrder)
@@ -48,28 +49,96 @@ export function phoneVariants(e164) {
   return [...variants];
 }
 
-async function teamPushTokens(supabase) {
+export function teamAlertEmails() {
+  return String(process.env.DOT_ORDER_ALERT_EMAILS || '')
+    .split(',')
+    .map((e) => e.trim().toLowerCase())
+    .filter((e) => e.includes('@'));
+}
+
+/** The last 9 digits identify a Zimbabwe number whichever way it was typed. */
+const phoneKey = (raw) => String(raw || '').replace(/\D/g, '').slice(-9);
+
+const isExpoToken = (t) => typeof t === 'string' && /^Expo(nent)?PushToken\[/.test(t);
+
+function isMissingTable(error) {
+  return /42P01|PGRST205/.test(`${error?.code || ''} ${error?.message || ''}`);
+}
+
+/**
+ * The team accounts and every phone they are signed in on.
+ * Accounts are found by phone (any format: "+263 77 123 4567", "0771234567",
+ * "263771234567") or by email (DOT_ORDER_ALERT_EMAILS).
+ */
+export async function teamRecipients(supabase) {
   const phones = teamAlertPhones();
-  if (!phones.length) return [];
-  const { data, error } = await supabase
-    .from('user_profiles')
-    .select('id, phone, push_token')
-    .in('phone', phones.flatMap(phoneVariants));
-  if (error) {
-    console.warn('[TeamOrderAlert] account lookup failed:', error.message);
+  const emails = teamAlertEmails();
+  const accounts = new Map();
+  if (!supabase || (!phones.length && !emails.length)) return { phones, emails, accounts: [], tokens: [] };
+
+  if (phones.length) {
+    const keys = new Set(phones.map(phoneKey));
+    // Exact formats first, then a loose match that allows spaces/dashes in the
+    // stored number; both are checked again on the last 9 digits below.
+    const loose = [...keys].map((k) => `phone.ilike.*${k.split('').join('*')}`).join(',');
+    const [exact, fuzzy] = await Promise.all([
+      supabase.from('user_profiles').select('id, phone, email, push_token').in('phone', phones.flatMap(phoneVariants)),
+      supabase.from('user_profiles').select('id, phone, email, push_token').or(loose),
+    ]);
+    if (exact.error && fuzzy.error) console.warn('[TeamOrderAlert] account lookup failed:', exact.error.message);
+    for (const p of [...(exact.data || []), ...(fuzzy.data || [])]) {
+      if (keys.has(phoneKey(p.phone))) accounts.set(p.id, p);
+    }
+  }
+  if (emails.length) {
+    const { data, error } = await supabase
+      .from('user_profiles')
+      .select('id, phone, email, push_token')
+      .in('email', emails);
+    if (error) console.warn('[TeamOrderAlert] email lookup failed:', error.message);
+    for (const p of data || []) accounts.set(p.id, p);
+  }
+
+  const list = [...accounts.values()].map((a) => ({ ...a, devices: new Set(isExpoToken(a.push_token) ? [a.push_token] : []) }));
+  if (list.length) {
+    // Every phone each account is signed in on (not just the last one).
+    const { data, error } = await supabase
+      .from('user_push_tokens')
+      .select('token, user_id')
+      .in('user_id', list.map((a) => a.id));
+    if (error && !isMissingTable(error)) console.warn('[TeamOrderAlert] device lookup failed:', error.message);
+    for (const row of data || []) {
+      const acc = list.find((a) => a.id === row.user_id);
+      if (acc && isExpoToken(row.token)) acc.devices.add(row.token);
+    }
+  }
+
+  const accountsOut = list.map((a) => ({ id: a.id, phone: a.phone, email: a.email, devices: [...a.devices] }));
+  const tokens = [...new Set(accountsOut.flatMap((a) => a.devices))];
+  if (!accountsOut.length) {
+    console.warn('[TeamOrderAlert] no DOT app account has the number(s)/email(s) in DOT_ORDER_ALERT_PHONES / DOT_ORDER_ALERT_EMAILS');
+  }
+  for (const a of accountsOut) {
+    if (!a.devices.length) {
+      console.warn(`[TeamOrderAlert] team account ${a.phone || a.email} has no phone signed in with notifications allowed`);
+    }
+  }
+  return { phones, emails, accounts: accountsOut, tokens };
+}
+
+async function teamPushTokens(supabase) {
+  try {
+    return (await teamRecipients(supabase)).tokens;
+  } catch (err) {
+    console.warn('[TeamOrderAlert] recipient lookup failed:', err?.message);
     return [];
   }
-  const found = data || [];
-  if (!found.length) {
-    console.warn('[TeamOrderAlert] no DOT app account has the number(s) in DOT_ORDER_ALERT_PHONES');
-  }
-  const tokens = found
-    .map((p) => p.push_token)
-    .filter((t) => typeof t === 'string' && t.startsWith('ExponentPushToken'));
-  if (found.length && !tokens.length) {
-    console.warn('[TeamOrderAlert] the team account has no push token: sign in to the DOT app on that phone and allow notifications');
-  }
-  return [...new Set(tokens)];
+}
+
+/** A phone that uninstalled the app or signed out elsewhere: stop sending to it. */
+async function forgetDeadTokens(supabase, tokens) {
+  if (!tokens.length) return;
+  await supabase.from('user_push_tokens').delete().in('token', tokens).then(() => {}, () => {});
 }
 
 async function onlineRiderCount(supabase) {
@@ -108,7 +177,7 @@ export function newOrderText({ orderNumber, storeName, totalAmount = null, onlin
 
 async function pushToTeam(supabase, { title, body, data }) {
   const result = { sent: 0, failed: 0 };
-  if (!supabase || !teamAlertPhones().length) return result;
+  if (!supabase || (!teamAlertPhones().length && !teamAlertEmails().length)) return result;
   try {
     const tokens = await teamPushTokens(supabase);
     if (!tokens.length) return result;
@@ -126,14 +195,17 @@ async function pushToTeam(supabase, { title, body, data }) {
       headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
       timeout: 10000,
     });
-    for (const ticket of res.data?.data || []) {
+    const dead = [];
+    (res.data?.data || []).forEach((ticket, i) => {
       if (ticket?.status === 'ok') {
         result.sent += 1;
       } else {
         result.failed += 1;
+        if (ticket?.details?.error === 'DeviceNotRegistered' && tokens[i]) dead.push(tokens[i]);
         console.warn('[TeamOrderAlert] push rejected:', ticket?.message, ticket?.details?.error || '');
       }
-    }
+    });
+    await forgetDeadTokens(supabase, dead);
   } catch (err) {
     console.warn('[TeamOrderAlert] push failed:', err?.message);
   }
@@ -171,3 +243,38 @@ export async function alertDotTeamNewOrder(supabase, { orderId, orderNumber, sto
     data: { type: 'team_new_order', orderNumber: orderNumber || null },
   });
 }
+
+/** Admin: who would get an order alert right now, and a test alert. */
+export function registerTeamAlertRoutes(app, requireAdmin) {
+  app.get('/admin/team-alerts/status', requireAdmin, async (req, res) => {
+    try {
+      const r = await teamRecipients(globalSupabase());
+      const accounts = r.accounts;
+      const byKey = (p) => accounts.filter((a) => phoneKey(a.phone) === phoneKey(p));
+      return res.json({
+        phones: r.phones.map((p) => ({ phone: p, accounts: byKey(p).length, devices: byKey(p).reduce((n, a) => n + a.devices.length, 0) })),
+        emails: r.emails.map((e) => {
+          const hit = accounts.filter((a) => String(a.email || '').toLowerCase() === e);
+          return { email: e, accounts: hit.length, devices: hit.reduce((n, a) => n + a.devices.length, 0) };
+        }),
+        devices: r.tokens.length,
+      });
+    } catch (error) {
+      return res.status(500).json({ error: 'Could not check order alerts', details: error.message });
+    }
+  });
+
+  app.post('/admin/team-alerts/test', requireAdmin, async (req, res) => {
+    const result = await pushToTeam(globalSupabase(), {
+      title: 'Test order alert',
+      body: 'If you can see this, new order alerts will reach this phone.',
+      data: { type: 'team_test_alert' },
+    });
+    return res.json(result);
+  });
+}
+
+let supabaseRef = null;
+/** server.js hands over its Supabase client for the admin routes. */
+export function setTeamAlertSupabase(client) { supabaseRef = client; }
+function globalSupabase() { return supabaseRef; }

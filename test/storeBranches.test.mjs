@@ -72,8 +72,12 @@ test('every branch closed: the nearest one is chosen and reported closed', () =>
 });
 
 test('without a customer position, the first open location is used', () => {
-  assert.equal(chooseBranch({ ...store, is_open: false }, [westgate], null, null).location.branch_id, 'b1');
-  assert.equal(chooseBranch(store, [westgate], null, null).location.branch_id, null);
+  assert.equal(chooseBranch(store, [{ ...westgate, is_open: true }], null, null).location.branch_id, null);
+});
+
+test('switching the store off closes every branch: nothing takes orders', () => {
+  const pick = chooseBranch({ ...store, is_open: false }, [{ ...westgate, is_open: true }], null, null);
+  assert.equal(pick.accepting, false);
 });
 
 test('a branch needs a name, an address and a map location', () => {

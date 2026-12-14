@@ -69,7 +69,8 @@ export function branchLocations(store, branches = []) {
       city: b.city || null,
       latitude: b.latitude,
       longitude: b.longitude,
-      is_open: b.is_open,
+      // Closing the store (its open/closed switch) closes every branch too.
+      is_open: store.is_open === false ? false : b.is_open,
       operating_hours: b.operating_hours ?? store.operating_hours ?? null,
       delivery_radius_km: b.delivery_radius_km ?? store.delivery_radius_km ?? null,
     }));

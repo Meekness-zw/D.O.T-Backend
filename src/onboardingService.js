@@ -10,6 +10,19 @@ const COURIER_BUCKET = process.env.SUPABASE_COURIER_BUCKET || 'courier-documents
 const MERCHANT_BUCKET = process.env.SUPABASE_MERCHANT_BUCKET || 'merchant-documents';
 const STORE_LOGOS_BUCKET = process.env.SUPABASE_STORE_LOGOS_BUCKET || 'store-logos';
 
+/**
+ * The open/active fields a profile save writes. Only a new store is opened and
+ * activated; an existing one keeps what the merchant or the admin set unless
+ * the save actually sends the open/closed switch.
+ */
+export function storeOpenFields({ is_open, isNewStore }) {
+  const out = {};
+  if (is_open !== undefined && is_open !== null) out.is_open = is_open !== false;
+  else if (isNewStore) out.is_open = true;
+  if (isNewStore) out.is_active = true;
+  return out;
+}
+
 function requireSupabase() {
   if (!supabase) {
     throw new Error('Server not configured (missing SUPABASE_SERVICE_ROLE_KEY)');
@@ -664,9 +677,11 @@ export async function upsertMerchantOnboarding({
             ? operating_hours
             : null
         : null,
-    is_open: is_open !== false,
-    is_active: true,
+    // is_active: a new store starts active; an existing one keeps what the admin set.
   };
+  // Saving the profile must not reopen a store someone closed: the switch
+  // only changes when it is sent. A new store starts open.
+  Object.assign(storePayload, storeOpenFields({ is_open, isNewStore: !existingStore?.id }));
   if (delivery_radius_km !== undefined && delivery_radius_km !== null && delivery_radius_km !== '') {
     const radius = Number(delivery_radius_km);
     if (Number.isFinite(radius) && radius > 0) {

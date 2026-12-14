@@ -212,12 +212,29 @@ function buildDayMapFromOperatingHours(oh) {
 /**
  * @returns {{ accepting: boolean, reason: 'inactive'|'manual_closed'|'outside_hours'|null, message: string }}
  */
+// "Close all stores" from the admin dashboard (platformSettings.js keeps this
+// in step with the database). While it is on, no store takes orders.
+let platformClosure = { closed: false, message: null };
+
+export function setPlatformClosure(state) {
+  platformClosure = { closed: !!state?.closed, message: state?.message || null };
+}
+
+export function getPlatformClosure() {
+  return platformClosure;
+}
+
+export const PLATFORM_CLOSED_MESSAGE = 'All stores on DOT are closed right now. Please check back later.';
+
 export function getStoreOrderEligibility(store, now = new Date()) {
   if (!store) {
     return { accepting: false, reason: 'inactive', message: 'Store not found.' };
   }
   if (store.is_active === false) {
     return { accepting: false, reason: 'inactive', message: 'This store is not available.' };
+  }
+  if (platformClosure.closed) {
+    return { accepting: false, reason: 'platform_closed', message: platformClosure.message || PLATFORM_CLOSED_MESSAGE };
   }
   if (store.is_open === false) {
     return {
@@ -308,6 +325,8 @@ export function enrichStoreForCustomerListing(store, now = new Date()) {
   const { accepting, reason, message } = getStoreOrderEligibility(store, now);
   return {
     ...store,
+    // So apps that work out open/closed themselves also see it closed.
+    ...(reason === 'platform_closed' ? { is_open: false } : {}),
     is_open_now: accepting,
     closed_reason: accepting ? null : reason,
     closed_message: accepting ? null : message,
