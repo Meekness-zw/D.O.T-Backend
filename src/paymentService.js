@@ -905,7 +905,8 @@ export async function finalizeOrderPaymentFromPesepay({ payment, paymentStatus, 
       storeName: [store?.store_name, ...siblings.map((s) => s.storeName)].filter(Boolean).join(' + '),
       // What the stores are owed (no delivery fee or DOT markup), as stores see it.
       totalAmount: Math.round((storeOrderAmount(order.subtotal) + siblings.reduce((t, s) => t + s.storeAmount, 0)) * 100) / 100,
-    }).catch(() => {});
+      coveredOrderIds: siblings.map((s) => s.id),
+    }).catch((err) => console.warn('[TeamOrderAlert] will retry:', err?.message));
 
     return { order: updatedOrder, walletTransaction: merchantTx };
   }

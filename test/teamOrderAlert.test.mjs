@@ -15,6 +15,9 @@ const fakeSupabase = {
       _or: null,
       _delete: false,
       select() { return q; },
+      update() { q._update = true; return q; },
+      // This file runs without the team_order_alerts table (see teamOrderAlertRetry.test.mjs).
+      insert() { return Promise.resolve({ error: { code: 'PGRST205', message: 'no table' } }); },
       delete() { q._delete = true; return q; },
       eq() { return q; },
       in(col, values) { q._col = col; q._in = values; return q; },

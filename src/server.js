@@ -186,7 +186,7 @@ import { createRequireApprovedCourier } from './courierApproval.js';
 import { createRequireApprovedMerchant } from './merchantApproval.js';
 import * as quickbooksService from './quickbooksService.js';
 import { getUserLanguage, getUserLanguages, render, saveUserLanguage } from './i18n.js';
-import { alertDotTeam, registerTeamAlertRoutes, setTeamAlertSupabase } from './teamOrderAlert.js';
+import { alertDotTeam, registerTeamAlertRoutes, setTeamAlertSupabase, startTeamAlertSweep } from './teamOrderAlert.js';
 import { PartnerError, adminPartnerView, setStorePartners, customerPartnerStores, arePartnerStores, extraStopFeeUsd } from './storePartners.js';
 import { collapseGroupJobs, courierGroupStops, groupPayableTotal, groupReadyForCouriers } from './orderGroups.js';
 import { registerBroadcastRoutes } from './broadcastRoutes.js';
@@ -5025,8 +5025,16 @@ app.put('/users/me/push-token', requireAuth, async (req, res) => {
       .from('user_push_tokens')
       .upsert({ token, user_id: req.userId, role, updated_at: new Date().toISOString() });
     if (deviceError && !/PGRST205|42P01/.test(`${deviceError.code} ${deviceError.message}`)) {
-      console.warn('push device save failed:', deviceError.message);
+      // Tell the app, so it tries again: otherwise this phone would miss alerts.
+      throw new Error(deviceError.message || 'Failed to save this phone');
     }
+    // This phone now belongs to this account only (a sign-out may have failed offline).
+    const { error: otherError } = await supabase
+      .from('user_profiles')
+      .update({ push_token: null, push_role: null })
+      .eq('push_token', token)
+      .neq('id', req.userId);
+    if (otherError) console.warn('push token cleanup failed:', otherError.message);
     return res.json({ success: true });
   } catch (error) {
     console.error('PUT /users/me/push-token error:', error);
@@ -14475,6 +14483,8 @@ app.listen(PORT, () => {
   startScheduledNotifications();
   // "Close all stores" (admin dashboard), kept in step across servers.
   startPlatformSettings();
+  // New-order alerts to the DOT team: retry any that did not reach every phone.
+  startTeamAlertSweep();
   console.log(`📍 Server: http://localhost:${PORT}`);
   console.log(`🌍 Environment: ${NODE_ENV}`);
   const twilioStatus = twilioConfigStatus();

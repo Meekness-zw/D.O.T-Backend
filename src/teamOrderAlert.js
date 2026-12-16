@@ -14,11 +14,19 @@
  *  - a store accepts an order and it opens to riders (alertDotTeam)
  *  - a rider drops an order back into the pool       (alertDotTeam, reopened)
  *
+ * New-order alerts are recorded per order in team_order_alerts and retried
+ * (every 30 seconds, for 2 hours) until every team phone has been sent it. The same
+ * sweep picks up paid orders whose alert never started (restart, crash).
+ *
  * Never throws: an order must not fail because an alert did.
  */
 import axios from 'axios';
+import { storeOrderAmount } from './orderPaymentSplit.js';
 
 const EXPO_PUSH_URL = 'https://exp.host/--/api/v2/push/send';
+const EXPO_RECEIPTS_URL = 'https://exp.host/--/api/v2/push/getReceipts';
+const EXPO_HEADERS = { 'Content-Type': 'application/json', Accept: 'application/json' };
+const EXPO_BATCH = 100; // Expo refuses more per request
 
 /** Where tapping a team alert goes: the management site (stores DOT manages). */
 export function teamDashboardUrl() {
@@ -74,7 +82,9 @@ export async function teamRecipients(supabase) {
   const phones = teamAlertPhones();
   const emails = teamAlertEmails();
   const accounts = new Map();
-  if (!supabase || (!phones.length && !emails.length)) return { phones, emails, accounts: [], tokens: [] };
+  // False when a lookup failed: some phones may be missing, so try again later.
+  let complete = true;
+  if (!supabase || (!phones.length && !emails.length)) return { phones, emails, accounts: [], tokens: [], complete: true };
 
   if (phones.length) {
     const keys = new Set(phones.map(phoneKey));
@@ -85,7 +95,11 @@ export async function teamRecipients(supabase) {
       supabase.from('user_profiles').select('id, phone, email, push_token').in('phone', phones.flatMap(phoneVariants)),
       supabase.from('user_profiles').select('id, phone, email, push_token').or(loose),
     ]);
-    if (exact.error && fuzzy.error) console.warn('[TeamOrderAlert] account lookup failed:', exact.error.message);
+    const lookupError = exact.error || fuzzy.error;
+    if (lookupError) {
+      complete = false;
+      console.warn('[TeamOrderAlert] account lookup failed:', lookupError.message);
+    }
     for (const p of [...(exact.data || []), ...(fuzzy.data || [])]) {
       if (keys.has(phoneKey(p.phone))) accounts.set(p.id, p);
     }
@@ -95,7 +109,10 @@ export async function teamRecipients(supabase) {
       .from('user_profiles')
       .select('id, phone, email, push_token')
       .in('email', emails);
-    if (error) console.warn('[TeamOrderAlert] email lookup failed:', error.message);
+    if (error) {
+      complete = false;
+      console.warn('[TeamOrderAlert] email lookup failed:', error.message);
+    }
     for (const p of data || []) accounts.set(p.id, p);
   }
 
@@ -106,7 +123,10 @@ export async function teamRecipients(supabase) {
       .from('user_push_tokens')
       .select('token, user_id')
       .in('user_id', list.map((a) => a.id));
-    if (error && !isMissingTable(error)) console.warn('[TeamOrderAlert] device lookup failed:', error.message);
+    if (error && !isMissingTable(error)) {
+      complete = false;
+      console.warn('[TeamOrderAlert] device lookup failed:', error.message);
+    }
     for (const row of data || []) {
       const acc = list.find((a) => a.id === row.user_id);
       if (acc && isExpoToken(row.token)) acc.devices.add(row.token);
@@ -123,22 +143,27 @@ export async function teamRecipients(supabase) {
       console.warn(`[TeamOrderAlert] team account ${a.phone || a.email} has no phone signed in with notifications allowed`);
     }
   }
-  return { phones, emails, accounts: accountsOut, tokens };
+  return { phones, emails, accounts: accountsOut, tokens, complete };
 }
 
-async function teamPushTokens(supabase) {
+async function safeRecipients(supabase) {
   try {
-    return (await teamRecipients(supabase)).tokens;
+    return await teamRecipients(supabase);
   } catch (err) {
     console.warn('[TeamOrderAlert] recipient lookup failed:', err?.message);
-    return [];
+    return { accounts: [], tokens: [], complete: false };
   }
 }
 
-/** A phone that uninstalled the app or signed out elsewhere: stop sending to it. */
+/** The app was removed from that phone: stop sending to it. */
 async function forgetDeadTokens(supabase, tokens) {
   if (!tokens.length) return;
-  await supabase.from('user_push_tokens').delete().in('token', tokens).then(() => {}, () => {});
+  try {
+    await supabase.from('user_push_tokens').delete().in('token', tokens);
+    await supabase.from('user_profiles').update({ push_token: null, push_role: null }).in('push_token', tokens);
+  } catch (err) {
+    console.warn('[TeamOrderAlert] could not forget old phones:', err?.message);
+  }
 }
 
 async function onlineRiderCount(supabase) {
@@ -175,41 +200,123 @@ export function newOrderText({ orderNumber, storeName, totalAmount = null, onlin
   };
 }
 
-async function pushToTeam(supabase, { title, body, data }) {
-  const result = { sent: 0, failed: 0 };
-  if (!supabase || (!teamAlertPhones().length && !teamAlertEmails().length)) return result;
-  try {
-    const tokens = await teamPushTokens(supabase);
-    if (!tokens.length) return result;
-    const messages = tokens.map((to) => ({
-      to,
-      title,
-      body,
-      sound: 'default',
-      priority: 'high',
-      channelId: 'default',
-      // 'all' so the app shows it whichever role the team account is signed in as.
-      data: { ...data, audience: 'all', url: teamDashboardUrl() },
-    }));
-    const res = await axios.post(EXPO_PUSH_URL, messages, {
-      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-      timeout: 10000,
-    });
-    const dead = [];
-    (res.data?.data || []).forEach((ticket, i) => {
-      if (ticket?.status === 'ok') {
-        result.sent += 1;
-      } else {
-        result.failed += 1;
-        if (ticket?.details?.error === 'DeviceNotRegistered' && tokens[i]) dead.push(tokens[i]);
-        console.warn('[TeamOrderAlert] push rejected:', ticket?.message, ticket?.details?.error || '');
-      }
-    });
-    await forgetDeadTokens(supabase, dead);
-  } catch (err) {
-    console.warn('[TeamOrderAlert] push failed:', err?.message);
+const wait = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
+
+/** Network trouble, rate limits and Expo outages are worth another try. */
+async function expoPost(url, payload) {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      return await axios.post(url, payload, { headers: EXPO_HEADERS, timeout: 10000 });
+    } catch (err) {
+      const status = err?.response?.status;
+      if (attempt >= 3 || (status && status !== 429 && status < 500)) throw err;
+      await wait(500 * attempt);
+    }
   }
-  console.log('[TeamOrderAlert]', title, result);
+}
+
+/** Send one message to each phone; says exactly which phones took it. */
+async function sendToPhones(supabase, tokens, { title, body, data }) {
+  const out = { ok: [], dead: [], failed: [], tickets: [], error: null };
+  const message = (to) => ({
+    to,
+    title,
+    body,
+    sound: 'default',
+    priority: 'high',
+    channelId: 'default',
+    // 'all' so the app shows it whichever role the team account is signed in as.
+    data: { ...data, audience: 'all', url: teamDashboardUrl() },
+  });
+  const send = async (batch) => {
+    let tickets;
+    try {
+      tickets = (await expoPost(EXPO_PUSH_URL, batch.map(message))).data?.data || [];
+    } catch (err) {
+      const status = err?.response?.status;
+      // Expo refuses a whole batch over one bad token: send to each phone alone.
+      if (batch.length > 1 && status >= 400 && status < 500 && status !== 429) {
+        for (const token of batch) await send([token]);
+        return;
+      }
+      out.error = err?.response?.data?.errors?.[0]?.message || err?.message || 'push failed';
+      out.failed.push(...batch);
+      console.warn('[TeamOrderAlert] push failed:', out.error);
+      return;
+    }
+    batch.forEach((token, i) => {
+      const ticket = tickets[i];
+      if (ticket?.status === 'ok') {
+        out.ok.push(token);
+        if (ticket.id) out.tickets.push({ id: ticket.id, token });
+        return;
+      }
+      if (ticket?.details?.error === 'DeviceNotRegistered') out.dead.push(token);
+      else out.failed.push(token);
+      out.error = ticket?.message || 'No answer from Expo for this phone';
+      console.warn('[TeamOrderAlert] push rejected:', out.error, ticket?.details?.error || '');
+    });
+  };
+  for (let i = 0; i < tokens.length; i += EXPO_BATCH) await send(tokens.slice(i, i + EXPO_BATCH));
+  await forgetDeadTokens(supabase, out.dead);
+  return out;
+}
+
+/**
+ * Receipts say whether Apple/Google took the message ("ok" from Expo only
+ * means Expo did). Returns the tickets with no receipt yet as `waiting`.
+ */
+async function checkReceipts(supabase, tickets) {
+  const out = { delivered: [], dead: [], failed: [], waiting: [], error: null };
+  for (let i = 0; i < tickets.length; i += EXPO_BATCH) {
+    const batch = tickets.slice(i, i + EXPO_BATCH);
+    let receipts = {};
+    try {
+      receipts = (await expoPost(EXPO_RECEIPTS_URL, { ids: batch.map((t) => t.id) })).data?.data || {};
+    } catch (err) {
+      console.warn('[TeamOrderAlert] receipt check failed:', err?.message);
+    }
+    for (const t of batch) {
+      const receipt = receipts[t.id];
+      if (!receipt) out.waiting.push(t);
+      else if (receipt.status === 'ok') out.delivered.push(t.token);
+      else {
+        out.error = receipt.message || receipt.details?.error || 'not delivered';
+        console.warn('[TeamOrderAlert] not delivered:', out.error, receipt.details?.error || '');
+        (receipt.details?.error === 'DeviceNotRegistered' ? out.dead : out.failed).push(t.token);
+      }
+    }
+  }
+  await forgetDeadTokens(supabase, out.dead);
+  return out;
+}
+
+const RECEIPT_CHECKS_MS = [60 * 1000, 15 * 60 * 1000];
+
+/** Look at receipts after a minute, then 15; onFailed gets phones it missed. */
+function followReceipts(supabase, tickets, onFailed, step = 0) {
+  if (!tickets.length || step >= RECEIPT_CHECKS_MS.length) return;
+  setTimeout(async () => {
+    try {
+      const r = await checkReceipts(supabase, tickets);
+      if (r.failed.length) await onFailed?.(r.failed, r.error);
+      followReceipts(supabase, r.waiting, onFailed, step + 1);
+    } catch (err) {
+      console.warn('[TeamOrderAlert] receipt follow-up failed:', err?.message);
+    }
+  }, RECEIPT_CHECKS_MS[step]).unref?.();
+}
+
+const teamConfigured = () => teamAlertPhones().length > 0 || teamAlertEmails().length > 0;
+
+async function pushToTeam(supabase, message) {
+  if (!supabase || !teamConfigured()) return { sent: 0, failed: 0 };
+  const { tokens } = await safeRecipients(supabase);
+  if (!tokens.length) return { sent: 0, failed: 0 };
+  const r = await sendToPhones(supabase, tokens, message);
+  followReceipts(supabase, r.tickets);
+  const result = { sent: r.ok.length, failed: r.failed.length + r.dead.length };
+  console.log('[TeamOrderAlert]', message.title, result);
   return result;
 }
 
@@ -223,25 +330,240 @@ export async function alertDotTeam(supabase, { orderNumber, storeName, reopened 
   });
 }
 
-// Payment callbacks can arrive more than once for the same order; alert once.
+// ---- New orders: recorded, and retried until every phone has been sent it ----
+
+const LEDGER = 'team_order_alerts';
+const CLAIM_MS = 2 * 60 * 1000; // a send that died midway is retried after this
+const RETRY_MS = 30 * 1000;
+const GIVE_UP_MS = 2 * 60 * 60 * 1000;
+const MAX_ATTEMPTS = 240;
+const MISSED_WINDOW_MS = 6 * 60 * 60 * 1000;
+const inFuture = (ms) => new Date(Date.now() + ms).toISOString();
+
+async function newOrderMessage(supabase, row) {
+  const onlineRiders = await onlineRiderCount(supabase);
+  const { title, body } = newOrderText({
+    orderNumber: row.order_number,
+    storeName: row.store_name,
+    totalAmount: row.amount,
+    onlineRiders,
+  });
+  return { title, body, data: { type: 'team_new_order', orderNumber: row.order_number || null } };
+}
+
+async function saveAlert(supabase, orderId, fields) {
+  const { error } = await supabase.from(LEDGER).update(fields).eq('order_id', orderId);
+  if (error) console.warn('[TeamOrderAlert] could not record alert:', error.message);
+}
+
+/** Send a claimed alert to the phones that have not had it yet. */
+async function deliverNewOrder(supabase, row) {
+  const already = row.sent_tokens || [];
+  const { tokens, complete } = await safeRecipients(supabase);
+  const todo = tokens.filter((t) => !already.includes(t));
+  const r = todo.length
+    ? await sendToPhones(supabase, todo, await newOrderMessage(supabase, row))
+    : { ok: [], dead: [], failed: [], tickets: [], error: null };
+  const sentTokens = [...already, ...r.ok];
+  const done = complete && !r.failed.length && sentTokens.length > 0;
+  const lastError = done ? null : r.error || (complete ? 'No team phone is signed in with notifications allowed' : 'Could not look up the team phones');
+  await saveAlert(supabase, row.order_id, {
+    sent_tokens: sentTokens,
+    last_error: lastError,
+    ...(done
+      ? { status: 'sent', sent_at: new Date().toISOString() }
+      : { status: 'pending', next_attempt_at: inFuture(RETRY_MS) }),
+  });
+  // Apple/Google turned it down after Expo accepted it: send to those again.
+  followReceipts(supabase, r.tickets, async (missed, error) => {
+    const { data } = await supabase.from(LEDGER).select('sent_tokens').eq('order_id', row.order_id).maybeSingle();
+    if (!data) return;
+    await saveAlert(supabase, row.order_id, {
+      status: 'pending',
+      sent_tokens: (data.sent_tokens || []).filter((t) => !missed.includes(t)),
+      last_error: error,
+      next_attempt_at: new Date().toISOString(),
+    });
+  });
+  const result = { sent: r.ok.length, failed: r.failed.length + r.dead.length };
+  console.log('[TeamOrderAlert] new order', row.order_number || row.order_id, result, lastError || '');
+  return result;
+}
+
+// Only used while the team_order_alerts table is not there yet.
 const alertedNewOrders = new Map();
-const NEW_ORDER_DEDUPE_MS = 24 * 60 * 60 * 1000;
 
 /** A customer's order has just been placed and paid. */
-export async function alertDotTeamNewOrder(supabase, { orderId, orderNumber, storeName, totalAmount = null } = {}) {
-  const key = orderId || orderNumber;
-  const now = Date.now();
-  for (const [k, at] of alertedNewOrders) if (now - at > NEW_ORDER_DEDUPE_MS) alertedNewOrders.delete(k);
-  if (key && alertedNewOrders.has(key)) return { sent: 0, failed: 0, duplicate: true };
-  if (key) alertedNewOrders.set(key, now);
+export async function alertDotTeamNewOrder(
+  supabase,
+  { orderId, orderNumber, storeName, totalAmount = null, coveredOrderIds = [] } = {},
+) {
+  if (!supabase || !teamConfigured()) return { sent: 0, failed: 0 };
+  const row = {
+    order_id: orderId,
+    order_number: orderNumber == null ? null : String(orderNumber),
+    store_name: storeName || null,
+    amount: totalAmount,
+    status: 'pending',
+    attempts: 1,
+    next_attempt_at: inFuture(CLAIM_MS),
+  };
+  // The insert is the claim: payment callbacks can repeat, and the sweep or
+  // another server may be looking at the same order.
+  const { error } = await supabase.from(LEDGER).insert(row);
+  if (error?.code === '23505') return { sent: 0, failed: 0, duplicate: true };
+  if (coveredOrderIds.length) {
+    await supabase
+      .from(LEDGER)
+      .upsert(coveredOrderIds.map((id) => ({ order_id: id, status: 'covered' })), { onConflict: 'order_id', ignoreDuplicates: true });
+  }
+  if (!error) return deliverNewOrder(supabase, row);
 
-  const onlineRiders = supabase ? await onlineRiderCount(supabase) : null;
-  const { title, body } = newOrderText({ orderNumber, storeName, totalAmount, onlineRiders });
-  return pushToTeam(supabase, {
-    title,
-    body,
-    data: { type: 'team_new_order', orderNumber: orderNumber || null },
+  if (!isMissingTable(error)) console.warn('[TeamOrderAlert] could not record alert:', error.message);
+  const key = orderId || orderNumber;
+  for (const [k, at] of alertedNewOrders) if (Date.now() - at > 24 * 60 * 60 * 1000) alertedNewOrders.delete(k);
+  if (key && alertedNewOrders.has(key)) return { sent: 0, failed: 0, duplicate: true };
+  if (key) alertedNewOrders.set(key, Date.now());
+  const result = await pushToTeam(supabase, await newOrderMessage(supabase, row));
+  if (!result.sent && key) alertedNewOrders.delete(key); // let a repeat callback try again
+  return result;
+}
+
+async function retryPending(supabase) {
+  const { data, error } = await supabase
+    .from(LEDGER)
+    .select('order_id, order_number, store_name, amount, attempts, sent_tokens, created_at')
+    .eq('status', 'pending')
+    .lte('next_attempt_at', new Date().toISOString())
+    .limit(50);
+  if (error) {
+    if (!isMissingTable(error)) console.warn('[TeamOrderAlert] retry lookup failed:', error.message);
+    return false;
+  }
+  for (const row of data || []) {
+    if (Date.now() - new Date(row.created_at).getTime() > GIVE_UP_MS || row.attempts >= MAX_ATTEMPTS) {
+      console.error('[TeamOrderAlert] gave up on order', row.order_number || row.order_id);
+      await saveAlert(supabase, row.order_id, { status: 'expired' });
+      continue;
+    }
+    // Only one server wins this update, so nobody gets the retry twice.
+    const { data: claimed } = await supabase
+      .from(LEDGER)
+      .update({ attempts: row.attempts + 1, next_attempt_at: inFuture(CLAIM_MS) })
+      .eq('order_id', row.order_id)
+      .eq('status', 'pending')
+      .eq('attempts', row.attempts)
+      .select('order_id')
+      .maybeSingle();
+    if (claimed) await deliverNewOrder(supabase, row);
+  }
+  return true;
+}
+
+// Paid orders seen without an alert on the last sweep. The normal alert gets
+// one sweep's grace, since it starts a moment after the order turns paid.
+let unalerted = new Set();
+
+async function alertMissedOrders(supabase) {
+  const { data: orders, error } = await supabase
+    .from('orders')
+    .select('id, order_number, store_id, subtotal, group_id')
+    .eq('payment_status', 'paid')
+    .not('status', 'in', '(cancelled,awaiting_payment)')
+    .gte('created_at', inFuture(-MISSED_WINDOW_MS))
+    .order('created_at', { ascending: false })
+    .limit(200);
+  if (error) {
+    console.warn('[TeamOrderAlert] missed-order check failed:', error.message);
+    return;
+  }
+  const ids = (orders || []).map((o) => o.id);
+  if (!ids.length) { unalerted = new Set(); return; }
+  const { data: rows, error: ledgerError } = await supabase.from(LEDGER).select('order_id').in('order_id', ids);
+  if (ledgerError) return;
+  const known = new Set((rows || []).map((r) => r.order_id));
+  const missing = orders.filter((o) => !known.has(o.id));
+  const due = missing.filter((o) => unalerted.has(o.id));
+  unalerted = new Set(missing.map((o) => o.id));
+  if (!due.length) return;
+
+  const { data: stores } = await supabase.from('stores').select('id, store_name').in('id', [...new Set(due.map((o) => o.store_id))]);
+  const nameOf = new Map((stores || []).map((x) => [x.id, x.store_name]));
+  // Orders paid together (store + partner store) are one alert.
+  const groups = new Map();
+  for (const o of due) {
+    const key = o.group_id || o.id;
+    groups.set(key, [...(groups.get(key) || []), o]);
+  }
+  for (const group of groups.values()) {
+    const [first, ...rest] = group;
+    console.warn('[TeamOrderAlert] sending missed alert for order', first.order_number || first.id);
+    await alertDotTeamNewOrder(supabase, {
+      orderId: first.id,
+      orderNumber: first.order_number,
+      storeName: group.map((o) => nameOf.get(o.store_id)).filter(Boolean).join(' + '),
+      totalAmount: Math.round(group.reduce((t, o) => t + storeOrderAmount(o.subtotal), 0) * 100) / 100,
+      coveredOrderIds: rest.map((o) => o.id),
+    });
+  }
+}
+
+let sweeping = false;
+/** Retry unfinished alerts, and start any that never began. */
+export async function sweepTeamAlerts(supabase) {
+  if (sweeping || !supabase || !teamConfigured()) return;
+  sweeping = true;
+  try {
+    if (await retryPending(supabase)) await alertMissedOrders(supabase);
+  } catch (err) {
+    console.warn('[TeamOrderAlert] sweep failed:', err?.message);
+  } finally {
+    sweeping = false;
+  }
+}
+
+let sweepTimer = null;
+export function startTeamAlertSweep() {
+  if (sweepTimer || process.env.NODE_ENV === 'test') return;
+  sweepTimer = setInterval(() => sweepTeamAlerts(supabaseRef), RETRY_MS);
+  sweepTimer.unref?.();
+}
+
+/** The latest orders and how many phones each alert went to. */
+async function recentAlerts(supabase) {
+  const { data, error } = await supabase
+    .from(LEDGER)
+    .select('order_id, order_number, store_name, status, sent_tokens, last_error, created_at')
+    .neq('status', 'covered')
+    .order('created_at', { ascending: false })
+    .limit(20);
+  if (error) return { recent: [], setup_required: isMissingTable(error) };
+  return {
+    recent: (data || []).map(({ sent_tokens: sent, ...row }) => ({ ...row, phones: (sent || []).length })),
+    setup_required: false,
+  };
+}
+
+/** Test popup, waiting a few seconds to hear whether Apple/Google took it. */
+async function sendTestAlert(supabase) {
+  const { tokens } = await safeRecipients(supabase);
+  const r = await sendToPhones(supabase, tokens, {
+    title: 'Test order alert',
+    body: 'If you can see this, new order alerts will reach this phone.',
+    data: { type: 'team_test_alert' },
   });
+  const result = { sent: r.ok.length, failed: r.failed.length + r.dead.length, confirmed: 0, error: r.error };
+  let waiting = r.tickets;
+  for (let i = 0; i < 4 && waiting.length; i += 1) {
+    await wait(2500);
+    const c = await checkReceipts(supabase, waiting);
+    result.confirmed += c.delivered.length;
+    result.failed += c.failed.length + c.dead.length;
+    result.sent -= c.failed.length + c.dead.length;
+    result.error = c.error || result.error;
+    waiting = c.waiting;
+  }
+  return result;
 }
 
 /** Admin: who would get an order alert right now, and a test alert. */
@@ -258,6 +580,7 @@ export function registerTeamAlertRoutes(app, requireAdmin) {
           return { email: e, accounts: hit.length, devices: hit.reduce((n, a) => n + a.devices.length, 0) };
         }),
         devices: r.tokens.length,
+        ...(await recentAlerts(globalSupabase())),
       });
     } catch (error) {
       return res.status(500).json({ error: 'Could not check order alerts', details: error.message });
@@ -265,11 +588,12 @@ export function registerTeamAlertRoutes(app, requireAdmin) {
   });
 
   app.post('/admin/team-alerts/test', requireAdmin, async (req, res) => {
-    const result = await pushToTeam(globalSupabase(), {
-      title: 'Test order alert',
-      body: 'If you can see this, new order alerts will reach this phone.',
-      data: { type: 'team_test_alert' },
-    });
+    let result;
+    try {
+      result = await sendTestAlert(globalSupabase());
+    } catch (error) {
+      return res.status(500).json({ error: 'Could not send the test', details: error.message });
+    }
     return res.json(result);
   });
 }
