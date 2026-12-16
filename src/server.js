@@ -120,7 +120,8 @@ import {
   getAdminMerchantDetail,
 } from './adminService.js';
 import { supabaseAdmin as publicSupabase } from './supabaseAdminClient.js';
-import { enrichStoreForCustomerListing, assertStoreAcceptingOrders } from './storeHours.js';
+import { enrichStoreForCustomerListing, assertStoreAcceptingOrders, operatingHoursProblem } from './storeHours.js';
+import { scheduleReopen, cancelReopen, reopenTimes, startStoreReopens, ReopenError } from './storeReopen.js';
 import { getMerchantHelpPayload } from './merchantHelpContent.js';
 import { registerSupportChatRoutes } from './supportChatRoutes.js';
 import {
@@ -3036,6 +3037,8 @@ app.patch('/merchant/stores/:id', requireAuth, async (req, res) => {
     if (is_open !== undefined) update.is_open = !!is_open;
     if (is_active !== undefined) update.is_active = !!is_active;
     if (operating_hours !== undefined) {
+      const hoursProblem = operatingHoursProblem(operating_hours);
+      if (hoursProblem) return res.status(400).json({ error: 'Check the opening hours', details: hoursProblem });
       if (operating_hours === null) update.operating_hours = null;
       else if (typeof operating_hours === 'object') update.operating_hours = operating_hours;
     }
@@ -3052,6 +3055,8 @@ app.patch('/merchant/stores/:id', requireAuth, async (req, res) => {
     if (Object.keys(update).length === 0) {
       return res.status(400).json({ error: 'No fields to update', details: 'Provide at least one updatable field' });
     }
+    // Opened by hand: forget any "reopen at" time the DOT team set.
+    if (update.is_open === true) await cancelReopen(id);
     const { data: updated, error: updateError } = await supabase
       .from('stores')
       .update(update)
@@ -13652,6 +13657,7 @@ app.get('/admin/stores/:id', requireAdmin, async (req, res) => {
       .maybeSingle();
     if (error) throw new Error(error.message || 'Failed to load store');
     if (!store) return res.status(404).json({ error: 'Store not found' });
+    store.reopens_at = store.is_open === false ? (await reopenTimes([id])).get(id) || null : null;
 
     for (const [urlField, pathPrefix] of [['logo', /\/store-logos\/(.+)$/], ['banner_url', /\/store-logos\/(.+)$/]]) {
       try {
@@ -13719,7 +13725,7 @@ app.patch('/admin/stores/:id', requireAdmin, async (req, res) => {
     const { id } = req.params;
     const { data: store, error: storeError } = await supabase
       .from('stores')
-      .select('id')
+      .select('id, is_open, operating_hours')
       .eq('id', id)
       .maybeSingle();
     if (storeError || !store) return res.status(404).json({ error: 'Store not found' });
@@ -13747,6 +13753,8 @@ app.patch('/admin/stores/:id', requireAdmin, async (req, res) => {
     if (is_open !== undefined) update.is_open = !!is_open;
     if (is_active !== undefined) update.is_active = !!is_active;
     if (operating_hours !== undefined) {
+      const hoursProblem = operatingHoursProblem(operating_hours);
+      if (hoursProblem) return res.status(400).json({ error: 'Check the opening hours', details: hoursProblem });
       if (operating_hours === null) update.operating_hours = null;
       else if (typeof operating_hours === 'object') update.operating_hours = operating_hours;
     }
@@ -13761,6 +13769,15 @@ app.patch('/admin/stores/:id', requireAdmin, async (req, res) => {
       return res.status(400).json({ error: 'No fields to update', details: 'Provide at least one updatable field' });
     }
 
+    // Closing until the next opening time; any other use of the switch stands
+    // until someone changes it.
+    let reopensAt = null;
+    if (update.is_open === false && req.body?.reopen_at_next_opening === true) {
+      reopensAt = await scheduleReopen(id, update.operating_hours ?? store.operating_hours);
+    } else if (update.is_open === true || (update.is_open === false && store.is_open !== false)) {
+      await cancelReopen(id);
+    }
+
     const { data: updated, error: updateError } = await supabase
       .from('stores')
       .update(update)
@@ -13768,8 +13785,9 @@ app.patch('/admin/stores/:id', requireAdmin, async (req, res) => {
       .select()
       .single();
     if (updateError) throw new Error(updateError.message || 'Failed to update store');
-    return res.json(updated);
+    return res.json({ ...updated, reopens_at: reopensAt });
   } catch (error) {
+    if (error instanceof ReopenError) return res.status(error.status).json({ error: error.message });
     console.error('patch /admin/stores/:id error:', error);
     return res.status(500).json({ error: 'Failed to update store', details: error.message || 'Please try again later' });
   }
@@ -14483,6 +14501,8 @@ app.listen(PORT, () => {
   startScheduledNotifications();
   // "Close all stores" (admin dashboard), kept in step across servers.
   startPlatformSettings();
+  // Stores closed "until next opening time" go back on by themselves.
+  startStoreReopens();
   // New-order alerts to the DOT team: retry any that did not reach every phone.
   startTeamAlertSweep();
   console.log(`📍 Server: http://localhost:${PORT}`);

@@ -33,6 +33,7 @@ function parseTimeToMinutes(str) {
   if (typeof str !== 'string') return null;
   const m = str.trim().match(/^(\d{1,2}):(\d{2})$/);
   if (!m) return null;
+  if (m[1] === '24' && m[2] === '00') return 0; // midnight
   const h = Number(m[1]);
   const min = Number(m[2]);
   if (!Number.isFinite(h) || !Number.isFinite(min) || h < 0 || h > 23 || min < 0 || min > 59) {
@@ -257,27 +258,20 @@ export function getStoreOrderEligibility(store, now = new Date()) {
 
   const { timezone: tz, days } = normalized;
   const dayKey = getWeekdayKey(now, tz);
+  const cur = getMinutesInTimezone(now, tz);
+
+  // After midnight, last night's hours may still be running: Friday
+  // 18:00-02:00 covers 01:00 on Saturday, whatever Saturday's own hours are.
+  const yesterday = days[WEEKDAYS[(WEEKDAYS.indexOf(dayKey) + 6) % 7]];
+  const lateOpen = parseTimeToMinutes(yesterday?.open);
+  const lateClose = parseTimeToMinutes(yesterday?.close);
+  if (lateOpen != null && lateClose != null && lateClose <= lateOpen && cur < lateClose) {
+    return { accepting: true, reason: null, message: '' };
+  }
+
   const day = days[dayKey];
-
-  // Schedule exists for the week but this weekday has no row → treat as closed (not legacy is_open).
-  if (day === undefined && Object.keys(days).length > 0) {
-    return {
-      accepting: false,
-      reason: 'outside_hours',
-      message: 'This store is closed today.',
-    };
-  }
-
-  if (day === undefined) {
-    const accepting = store.is_open !== false;
-    return {
-      accepting,
-      reason: accepting ? null : 'manual_closed',
-      message: accepting ? '' : 'This store is closed right now.',
-    };
-  }
-
-  if (day.closed === true) {
+  // No row for today while other days have one: closed today.
+  if (day === undefined || day.closed === true) {
     return {
       accepting: false,
       reason: 'outside_hours',
@@ -288,23 +282,11 @@ export function getStoreOrderEligibility(store, now = new Date()) {
   const openM = parseTimeToMinutes(day.open);
   const closeM = parseTimeToMinutes(day.close);
 
-  if (openM == null || closeM == null) {
-    const accepting = store.is_open !== false;
-    return {
-      accepting,
-      reason: accepting ? null : 'manual_closed',
-      message: accepting ? '' : 'This store is closed right now.',
-    };
-  }
+  // Times that cannot be read: go by the switch, which is on here.
+  if (openM == null || closeM == null) return { accepting: true, reason: null, message: '' };
 
-  const cur = getMinutesInTimezone(now, tz);
-  let inside;
-  if (closeM > openM) {
-    inside = cur >= openM && cur < closeM;
-  } else {
-    inside = cur >= openM || cur < closeM;
-  }
-
+  // Closing at or before the opening time means closing after midnight.
+  const inside = cur >= openM && (closeM <= openM || cur < closeM);
   if (!inside) {
     return {
       accepting: false,
@@ -314,6 +296,69 @@ export function getStoreOrderEligibility(store, now = new Date()) {
   }
 
   return { accepting: true, reason: null, message: '' };
+}
+
+/**
+ * What is wrong with one day's hours, or null. Catches 12-hour times typed
+ * into a 24-hour field: "12:00-9:00" would keep a store open until 9 in the
+ * morning, and "00:30-17:00" opens it half an hour after midnight.
+ */
+export function dayHoursProblem(open, close) {
+  const o = parseTimeToMinutes(open);
+  const c = parseTimeToMinutes(close);
+  if (o == null || c == null) return 'Use 24-hour times, like 10:00 to 21:00.';
+  if (c < o && c > 6 * 60 && 24 * 60 - o + c > 16 * 60) {
+    const hint = c < 12 * 60 ? ` For ${close} at night, use ${fmtMinutes(c + 12 * 60)}.` : '';
+    return `${open} to ${close} means closing at ${close} the next day.${hint}`;
+  }
+  if (o < 5 * 60 && c > 6 * 60 && c < 22 * 60) {
+    return `${open} is just after midnight. For the afternoon, use ${fmtMinutes(o + 12 * 60)}.`;
+  }
+  return null;
+}
+
+function fmtMinutes(total) {
+  const m = total % (24 * 60);
+  return `${String(Math.floor(m / 60)).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`;
+}
+
+/** The first problem in a week of hours ("Friday: ..."), or null. */
+export function operatingHoursProblem(oh) {
+  const root = coerceRootObject(oh);
+  if (!root) return null;
+  for (const d of [...WEEKDAYS.slice(1), WEEKDAYS[0]]) {
+    const raw = pickDayRaw(root, d);
+    if (raw == null) continue;
+    const slot = normalizeDaySlot(raw);
+    if (slot.closed) continue;
+    const problem = dayHoursProblem(slot.open, slot.close);
+    if (problem) return `${capitalizeDay(d)}: ${problem}`;
+  }
+  return null;
+}
+
+/** Today's hours as text: "10:00–21:00", "Closed", or null when none are set. */
+export function hoursToday(oh, now = new Date()) {
+  const normalized = buildDayMapFromOperatingHours(oh);
+  if (!normalized) return null;
+  const day = normalized.days[getWeekdayKey(now, normalized.timezone)];
+  return !day || day.closed ? 'Closed' : `${day.open}–${day.close}`;
+}
+
+/** The next time this store's hours start, or null if they never do. */
+export function nextOpeningAt(oh, now = new Date()) {
+  const normalized = buildDayMapFromOperatingHours(oh);
+  if (!normalized) return null;
+  const { timezone: tz, days } = normalized;
+  const today = WEEKDAYS.indexOf(getWeekdayKey(now, tz));
+  const cur = getMinutesInTimezone(now, tz);
+  const minute = Math.floor(now.getTime() / 60000);
+  for (let d = 0; d <= 7; d += 1) {
+    const open = parseTimeToMinutes(days[WEEKDAYS[(today + d) % 7]]?.open);
+    const away = open == null ? 0 : d * 24 * 60 + open - cur;
+    if (away > 0) return new Date((minute + away) * 60000);
+  }
+  return null;
 }
 
 /** @deprecated internal — exported for tests */

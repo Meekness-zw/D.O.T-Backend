@@ -16,7 +16,7 @@
  *   PATCH  /merchant/stores/:storeId/main-branch { name }
  *   …and the same under /admin/stores/:storeId/…
  */
-import { getStoreOrderEligibility } from './storeHours.js';
+import { getStoreOrderEligibility, operatingHoursProblem } from './storeHours.js';
 import { haversineKm, storeDeliveryRadiusKm } from './deliveryFee.js';
 import { logAdminAction } from './adminAuth.js';
 
@@ -175,6 +175,8 @@ export function normalizeBranchInput(body = {}, { partial = false } = {}) {
   if (has('is_open')) out.is_open = body.is_open !== false;
   if (has('operating_hours')) {
     const oh = body.operating_hours;
+    const problem = operatingHoursProblem(oh);
+    if (problem) throw new BranchError(`Check the opening hours. ${problem}`);
     out.operating_hours = oh && typeof oh === 'object' && Object.keys(oh).some((k) => k !== 'timezone') ? oh : null;
   }
   if (has('payout_account_number') || has('payout_provider') || has('payout_method_type')) {
