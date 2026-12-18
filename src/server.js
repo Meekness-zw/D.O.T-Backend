@@ -140,8 +140,10 @@ import {
   courierPayoutsEnabled,
   reverseMerchantEarningsForOrder,
   storeOrderAmount,
+  computeSubtotalSplit,
 } from './orderPaymentSplit.js';
 import { createInternalCourier } from './internalCourierService.js';
+import { registerCashOrderRoutes } from './cashOrders.js';
 import {
   LATE_CANCEL_STATUSES,
   LATE_CANCEL_NOTE,
@@ -187,7 +189,7 @@ import { createRequireApprovedCourier } from './courierApproval.js';
 import { createRequireApprovedMerchant } from './merchantApproval.js';
 import * as quickbooksService from './quickbooksService.js';
 import { getUserLanguage, getUserLanguages, render, saveUserLanguage } from './i18n.js';
-import { alertDotTeam, registerTeamAlertRoutes, setTeamAlertSupabase, startTeamAlertSweep } from './teamOrderAlert.js';
+import { alertDotTeam, alertDotTeamNewOrder, registerTeamAlertRoutes, setTeamAlertSupabase, startTeamAlertSweep } from './teamOrderAlert.js';
 import { PartnerError, adminPartnerView, setStorePartners, customerPartnerStores, arePartnerStores, extraStopFeeUsd } from './storePartners.js';
 import { collapseGroupJobs, courierGroupStops, groupPayableTotal, groupReadyForCouriers } from './orderGroups.js';
 import { registerBroadcastRoutes } from './broadcastRoutes.js';
@@ -1318,8 +1320,8 @@ app.use((req, res, next) => {
 });
 
 const DASHBOARD_SECTIONS = {
-  admin: ['overview', 'users', 'orders', 'deliveries', 'merchants', 'couriers', 'stores', 'payments', 'discounts', 'approvals', 'settlements', 'withdrawals', 'companies', 'fleet', 'quickbooks', 'notifications'],
-  accountant: ['overview', 'users', 'orders', 'deliveries', 'merchants', 'couriers', 'stores', 'payments', 'settlements', 'withdrawals', 'companies', 'fleet', 'quickbooks'],
+  admin: ['overview', 'users', 'orders', 'deliveries', 'merchants', 'couriers', 'stores', 'payments', 'discounts', 'approvals', 'settlements', 'withdrawals', 'cash_orders', 'companies', 'fleet', 'quickbooks', 'notifications'],
+  accountant: ['overview', 'users', 'orders', 'deliveries', 'merchants', 'couriers', 'stores', 'payments', 'settlements', 'withdrawals', 'cash_orders', 'companies', 'fleet', 'quickbooks'],
   sales_marketing: ['overview', 'users', 'orders', 'merchants', 'couriers', 'stores', 'discounts', 'notifications', 'approvals', 'companies', 'fleet'],
 };
 
@@ -1351,6 +1353,8 @@ function dashboardRoleCanAccess(role, method, path) {
     // record each transfer. Scoped to /admin/settlements only — this does not
     // widen anything else they can write.
     if (path.startsWith('/admin/settlements')) return true;
+    // Cash orders: recording that DOT paid the store and got the rider's cash.
+    if (path.startsWith('/admin/cash-orders')) return true;
     // Accountants can inspect registered customers, merchants, and couriers,
     // but approval and user-management actions remain admin-only.
     if (path === '/admin/users/pending') return false;
@@ -5665,6 +5669,23 @@ app.get('/orders/:id', requireAuth, async (req, res) => {
       if (deliveryUnderWay) customer_phone = customerProfile?.phone || null;
     }
 
+    // Cash on delivery: what the rider collects at the door (both stores'
+    // orders when the customer ordered from two stores at once).
+    let cash_to_collect = null;
+    if (order.payment_method === 'cash') {
+      cash_to_collect = Number(order.total_amount) || 0;
+      const { data: own } = await supabase.from('orders').select('group_id').eq('id', order.id).maybeSingle();
+      if (own?.group_id) {
+        const { data: group } = await supabase
+          .from('orders')
+          .select('total_amount, status')
+          .eq('group_id', own.group_id)
+          .neq('status', 'cancelled');
+        if (group?.length) cash_to_collect = group.reduce((t, o) => t + (Number(o.total_amount) || 0), 0);
+      }
+      cash_to_collect = Math.round(cash_to_collect * 100) / 100;
+    }
+
     let requires_id_check = false;
     try {
       requires_id_check = await orderRequiresIdCheck(supabase, order.id);
@@ -5703,6 +5724,7 @@ app.get('/orders/:id', requireAuth, async (req, res) => {
         customer_full_name,
         customer_phone,
         requires_id_check,
+        cash_to_collect,
       },
     });
   } catch (error) {
@@ -7469,6 +7491,21 @@ async function createOrderGroup(req, res) {
     }
     const total = Math.round((Number(firstOrder.total_amount) + Number(secondOrder.total_amount)) * 100) / 100;
 
+    if (primaryBody.payment_method === 'cash') {
+      const { data: names } = await supabase
+        .from('stores')
+        .select('id, store_name')
+        .in('id', [firstOrder.store_id, secondOrder.store_id]);
+      const nameOf = new Map((names || []).map((x) => [x.id, x.store_name]));
+      alertDotTeamNewOrder(supabase, {
+        orderId: firstOrder.id,
+        orderNumber: firstOrder.order_number,
+        storeName: [nameOf.get(firstOrder.store_id), nameOf.get(secondOrder.store_id)].filter(Boolean).join(' + '),
+        totalAmount: Math.round((storeOrderAmount(firstOrder.subtotal) + storeOrderAmount(secondOrder.subtotal)) * 100) / 100,
+        coveredOrderIds: [secondOrder.id],
+      }).catch((err) => console.warn('[TeamOrderAlert] will retry:', err?.message));
+    }
+
     if (isWallet) {
       try {
         const prevBalance = await getWalletBalance(req.userId, 'customer');
@@ -7530,7 +7567,8 @@ async function cancelUnpaidGroupOrders(orders) {
       .from('orders')
       .update({ status: 'cancelled', payment_status: 'failed' })
       .eq('id', o.id)
-      .eq('status', 'awaiting_payment')
+      // A cash order is sent to the store at once, so it is 'pending' here.
+      .eq('status', o.payment_method === 'cash' ? 'pending' : 'awaiting_payment')
       .select('id')
       .maybeSingle();
     // Give back a discount-code use claimed by this order.
@@ -7572,10 +7610,13 @@ async function createOrderHandler(req, res) {
         details: 'EcoCash payments are not set up yet. Please pay another way.',
       });
     }
-    if (payment_method !== 'wallet' && !isEcocash && !isOnlineCheckoutMethod(payment_method)) {
+    // Cash: the customer pays the rider at the door. DOT pays the store up
+    // front, so the order goes to the store straight away.
+    const isCash = payment_method === 'cash';
+    if (payment_method !== 'wallet' && !isEcocash && !isCash && !isOnlineCheckoutMethod(payment_method)) {
       return res.status(400).json({
         error: 'Invalid payment_method',
-        details: 'payment_method must be pesepay, smilepay, ecocash, or wallet',
+        details: 'payment_method must be pesepay, smilepay, ecocash, wallet, or cash',
       });
     }
 
@@ -7907,8 +7948,11 @@ async function createOrderHandler(req, res) {
     // Online checkout (Pesepay or Smile Cash) creates the order awaiting
     // payment. The client then opens whichever hosted page the active gateway
     // returns. Wallet orders are paid in this same request, below.
+    // Cash orders skip online payment: the store sees them at once
+    // (payment_status stays pending until DOT has the cash).
     let paymentStatus = 'pending';
-    const orderStatus = 'awaiting_payment';
+    const orderStatus = isCash ? 'pending' : 'awaiting_payment';
+    const cashSplit = isCash ? computeSubtotalSplit(subtotal) : null;
 
     // Generate simple order_number
     const orderNumber = `DOT-${Date.now().toString(36).toUpperCase()}`;
@@ -7945,6 +7989,12 @@ async function createOrderHandler(req, res) {
         discount_code: discountResult?.codeRow?.code || null,
         discount_amount: discountAmount,
         discount_scope: discountResult ? 'delivery_fee' : null,
+        ...(cashSplit
+          ? {
+              platform_commission_amount: cashSplit.platformCommission,
+              merchant_earnings_amount: cashSplit.merchantEarnings,
+            }
+          : {}),
       })
       .select('*')
       .single();
@@ -8052,6 +8102,17 @@ async function createOrderHandler(req, res) {
     // merchant earnings/commission and the merchant notification are
     // identical regardless of payment method — the only difference is what
     // triggers the finalize (a webhook vs. this synchronous debit).
+    // Cash: alert the DOT team to pay the store (a grouped checkout sends one
+    // alert for both stores, from createOrderGroup).
+    if (isCash && !group) {
+      alertDotTeamNewOrder(supabase, {
+        orderId: order.id,
+        orderNumber: order.order_number,
+        storeName: store.store_name,
+        totalAmount: storeOrderAmount(order.subtotal ?? subtotal),
+      }).catch((err) => console.warn('[TeamOrderAlert] will retry:', err?.message));
+    }
+
     let finalOrder = order;
     if (payment_method === 'wallet' && !group?.deferWallet) {
       try {
@@ -11469,6 +11530,7 @@ registerScheduledNotificationRoutes(app, requireAdmin);
 registerPlatformSettingsRoutes(app, requireAdmin);
 setTeamAlertSupabase(supabase);
 registerTeamAlertRoutes(app, requireAdmin);
+registerCashOrderRoutes(app, requireAdmin, () => supabase);
 registerDeliveryCodeRoutes(app, requireAdmin);
 registerVariantLibraryRoutes(app, { requireAdmin, requireAuth });
 registerStoreBranchRoutes(app, { supabase, requireAuth, requireAdmin });

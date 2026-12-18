@@ -191,7 +191,25 @@ export function teamAlertText({ orderNumber, storeName, reopened = false, online
   return `${head.replace('  ', ' ')}${ridersLine(onlineRiders)}`;
 }
 
-export function newOrderText({ orderNumber, storeName, totalAmount = null, onlineRiders = null }) {
+const usd = (v) => {
+  const n = v == null ? NaN : Number(v);
+  return Number.isFinite(n) ? `US$${n.toFixed(2)}` : null;
+};
+
+/**
+ * cashToCollect set: a cash order. DOT pays the store (totalAmount) now; the
+ * rider collects cashToCollect from the customer.
+ */
+export function newOrderText({ orderNumber, storeName, totalAmount = null, onlineRiders = null, cashToCollect = null }) {
+  if (cashToCollect != null) {
+    const pay = usd(totalAmount);
+    const collect = usd(cashToCollect);
+    return {
+      title: orderNumber ? `CASH order #${orderNumber}: pay the store` : 'CASH order: pay the store',
+      body: `${storeName || 'A store'}: pay the store ${pay || 'its amount'} now so it can start. `
+        + `The rider collects ${collect || 'the total'} cash from the customer.${ridersLine(onlineRiders)}`,
+    };
+  }
   const amountNum = totalAmount == null ? NaN : Number(totalAmount);
   const amount = Number.isFinite(amountNum) ? ` · US$${amountNum.toFixed(2)}` : '';
   return {
@@ -340,15 +358,44 @@ const MAX_ATTEMPTS = 240;
 const MISSED_WINDOW_MS = 6 * 60 * 60 * 1000;
 const inFuture = (ms) => new Date(Date.now() + ms).toISOString();
 
+/** Cash orders: what the rider collects (the whole checkout), else null. */
+async function cashToCollect(supabase, orderId) {
+  if (!orderId) return null;
+  try {
+    const { data: order } = await supabase
+      .from('orders')
+      .select('id, payment_method, total_amount, group_id')
+      .eq('id', orderId)
+      .maybeSingle();
+    if (order?.payment_method !== 'cash') return null;
+    let rows = [order];
+    if (order.group_id) {
+      const { data } = await supabase.from('orders').select('total_amount').eq('group_id', order.group_id);
+      if (data?.length) rows = data;
+    }
+    return Math.round(rows.reduce((t, o) => t + (Number(o.total_amount) || 0), 0) * 100) / 100;
+  } catch {
+    return null;
+  }
+}
+
 async function newOrderMessage(supabase, row) {
-  const onlineRiders = await onlineRiderCount(supabase);
+  const [onlineRiders, cash] = await Promise.all([
+    onlineRiderCount(supabase),
+    cashToCollect(supabase, row.order_id),
+  ]);
   const { title, body } = newOrderText({
     orderNumber: row.order_number,
     storeName: row.store_name,
     totalAmount: row.amount,
     onlineRiders,
+    cashToCollect: cash,
   });
-  return { title, body, data: { type: 'team_new_order', orderNumber: row.order_number || null } };
+  return {
+    title,
+    body,
+    data: { type: 'team_new_order', orderNumber: row.order_number || null, cash: cash != null },
+  };
 }
 
 async function saveAlert(supabase, orderId, fields) {
@@ -465,18 +512,23 @@ async function retryPending(supabase) {
 let unalerted = new Set();
 
 async function alertMissedOrders(supabase) {
-  const { data: orders, error } = await supabase
+  // Paid orders, and cash orders (sent to the store before any money moves).
+  const recent = (column, value) => supabase
     .from('orders')
     .select('id, order_number, store_id, subtotal, group_id')
-    .eq('payment_status', 'paid')
+    .eq(column, value)
     .not('status', 'in', '(cancelled,awaiting_payment)')
     .gte('created_at', inFuture(-MISSED_WINDOW_MS))
     .order('created_at', { ascending: false })
     .limit(200);
+  const [paid, cash] = await Promise.all([recent('payment_status', 'paid'), recent('payment_method', 'cash')]);
+  const error = paid.error || cash.error;
   if (error) {
     console.warn('[TeamOrderAlert] missed-order check failed:', error.message);
     return;
   }
+  const seen = new Set();
+  const orders = [...(paid.data || []), ...(cash.data || [])].filter((o) => !seen.has(o.id) && seen.add(o.id));
   const ids = (orders || []).map((o) => o.id);
   if (!ids.length) { unalerted = new Set(); return; }
   const { data: rows, error: ledgerError } = await supabase.from(LEDGER).select('order_id').in('order_id', ids);
