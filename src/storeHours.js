@@ -42,6 +42,26 @@ function parseTimeToMinutes(str) {
   return h * 60 + min;
 }
 
+/**
+ * A day's hours in minutes, reading obvious 12-hour slips the way
+ * dayHoursProblem (below) suggests fixing them, so a typo never keeps a
+ * store open through the night or the early morning:
+ *   11:00-09:00 → 11:00-21:00  (closing "9" meant 9 pm, not 9 am next day)
+ *   00:30-17:00 → 12:30-17:00  (opening "12:30" typed as just after midnight)
+ * Real late nights (18:00-02:00) and 24-hour days are left alone.
+ */
+function dayMinutes(day) {
+  let open = parseTimeToMinutes(day?.open);
+  let close = parseTimeToMinutes(day?.close);
+  if (open == null || close == null) return { open, close };
+  if (close < open && close > 6 * 60 && 24 * 60 - open + close > 16 * 60 && close + 12 * 60 > open) {
+    close += 12 * 60;
+  } else if (open < 5 * 60 && close > 6 * 60 && close < 22 * 60 && open + 12 * 60 < close) {
+    open += 12 * 60;
+  }
+  return { open, close };
+}
+
 /** "08:00-20:00" or "08:00 - 20:00" */
 function parseHoursRangeString(str) {
   if (!str || typeof str !== 'string') return { open: null, close: null };
@@ -263,8 +283,7 @@ export function getStoreOrderEligibility(store, now = new Date()) {
   // After midnight, last night's hours may still be running: Friday
   // 18:00-02:00 covers 01:00 on Saturday, whatever Saturday's own hours are.
   const yesterday = days[WEEKDAYS[(WEEKDAYS.indexOf(dayKey) + 6) % 7]];
-  const lateOpen = parseTimeToMinutes(yesterday?.open);
-  const lateClose = parseTimeToMinutes(yesterday?.close);
+  const { open: lateOpen, close: lateClose } = dayMinutes(yesterday);
   if (lateOpen != null && lateClose != null && lateClose <= lateOpen && cur < lateClose) {
     return { accepting: true, reason: null, message: '' };
   }
@@ -279,8 +298,7 @@ export function getStoreOrderEligibility(store, now = new Date()) {
     };
   }
 
-  const openM = parseTimeToMinutes(day.open);
-  const closeM = parseTimeToMinutes(day.close);
+  const { open: openM, close: closeM } = dayMinutes(day);
 
   // Times that cannot be read: go by the switch, which is on here.
   if (openM == null || closeM == null) return { accepting: true, reason: null, message: '' };
@@ -354,7 +372,7 @@ export function nextOpeningAt(oh, now = new Date()) {
   const cur = getMinutesInTimezone(now, tz);
   const minute = Math.floor(now.getTime() / 60000);
   for (let d = 0; d <= 7; d += 1) {
-    const open = parseTimeToMinutes(days[WEEKDAYS[(today + d) % 7]]?.open);
+    const { open } = dayMinutes(days[WEEKDAYS[(today + d) % 7]]);
     const away = open == null ? 0 : d * 24 * 60 + open - cur;
     if (away > 0) return new Date((minute + away) * 60000);
   }

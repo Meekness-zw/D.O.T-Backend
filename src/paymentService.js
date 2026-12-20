@@ -7,6 +7,7 @@ import { computeSubtotalSplit, recordMerchantEarningsForOrderPayment, storeOrder
 import { insertUserNotification } from './orderNotifications.js';
 import { alertDotTeamNewOrder } from './teamOrderAlert.js';
 import { getWalletBalance } from './walletLedger.js';
+import { paidWhileStoreClosed } from './orderStoreOpen.js';
 import * as quickbooksService from './quickbooksService.js';
 
 const supabase = supabaseAdmin;
@@ -817,6 +818,38 @@ export async function finalizeOrderPaymentFromPesepay({ payment, paymentStatus, 
     if (order.status === 'cancelled') {
       await refundLatePaymentForCancelledOrder(order, payment);
       return { order, walletTransaction: null, skipped: true };
+    }
+
+    // The store has closed since the order was made (e.g. an order from last
+    // night paid this morning): don't send it to a closed store. Cancel it and
+    // put the money in the customer's wallet.
+    if (order.status === 'awaiting_payment') {
+      let check = { closed: null, orders: [] };
+      try {
+        check = await paidWhileStoreClosed(supabase, order.id, payment.created_at);
+      } catch (err) {
+        console.warn('[Payment] store open check failed (order goes ahead):', err?.message);
+      }
+      if (check.closed) {
+        console.warn(`[Payment] order ${order.order_number} paid while ${check.closed.storeName || 'its store'} is closed (${check.closed.reason}); refunding to wallet`);
+        const ids = [...new Set([order.id, ...check.orders.map((o) => o.id)])];
+        await supabase
+          .from('orders')
+          .update({ status: 'cancelled' })
+          .in('id', ids)
+          .eq('status', 'awaiting_payment');
+        // Best-effort: the column may not be there yet.
+        await supabase
+          .from('orders')
+          .update({ cancellation_reason: 'Store closed before payment completed' })
+          .in('id', ids)
+          .then(() => {}, () => {});
+        for (const o of check.orders) {
+          if (o.discount_code) await supabase.from('discount_code_redemptions').delete().eq('order_id', o.id);
+        }
+        await refundLatePaymentForCancelledOrder({ ...order, status: 'cancelled' }, payment);
+        return { order: { ...order, status: 'cancelled' }, walletTransaction: null, skipped: true, storeClosed: true };
+      }
     }
 
     const { platformCommission, merchantEarnings } = computeSubtotalSplit(order.subtotal);

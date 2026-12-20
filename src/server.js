@@ -144,6 +144,7 @@ import {
 } from './orderPaymentSplit.js';
 import { createInternalCourier } from './internalCourierService.js';
 import { registerCashOrderRoutes } from './cashOrders.js';
+import { checkOrderStoresOpen, storeClosedMessage } from './orderStoreOpen.js';
 import {
   LATE_CANCEL_STATUSES,
   LATE_CANCEL_NOTE,
@@ -7560,6 +7561,32 @@ async function createOrderGroup(req, res) {
   }
 }
 
+/**
+ * Before a payment starts: if the order's store (or its partner store) has
+ * closed since the order was made, cancel the unpaid order and say so, rather
+ * than take money for an order a closed store would receive. Returns true
+ * when it has answered the request.
+ */
+async function refuseIfStoreClosed(res, ord) {
+  let check;
+  try {
+    check = await checkOrderStoresOpen(supabase, ord.id);
+  } catch (err) {
+    console.warn('store open check before payment failed (payment goes ahead):', err?.message);
+    return false;
+  }
+  if (!check.closed) return false;
+  await cancelUnpaidGroupOrders(check.orders.length ? check.orders : [ord]);
+  res.status(403).json({
+    error: 'STORE_CLOSED',
+    code: 'STORE_CLOSED',
+    reason: check.closed.reason,
+    details: storeClosedMessage(check.closed),
+    orderCancelled: true,
+  });
+  return true;
+}
+
 /** Undo orders from a grouped checkout that could not be completed (never paid). */
 async function cancelUnpaidGroupOrders(orders) {
   for (const o of orders.filter(Boolean)) {
@@ -9553,6 +9580,7 @@ app.post('/payments/pesepay/start', requireAuth, async (req, res) => {
     if (ord.payment_method !== 'pesepay' || ord.status !== 'awaiting_payment') {
       return res.status(400).json({ error: 'Order is not awaiting Pesepay payment' });
     }
+    if (await refuseIfStoreClosed(res, ord)) return;
     // A grouped order (two partner stores, one checkout) is paid for as a whole.
     const expected = await groupPayableTotal(supabase, ord);
     if (!Number.isFinite(expected) || Math.abs(expected - Number(amount)) > 0.02) {
@@ -9659,6 +9687,7 @@ app.post('/payments/pesepay/direct', requireAuth, async (req, res) => {
     if (ord.payment_method !== 'pesepay' || ord.status !== 'awaiting_payment') {
       return res.status(400).json({ error: 'Order is not awaiting Pesepay payment' });
     }
+    if (await refuseIfStoreClosed(res, ord)) return;
     // A grouped order (two partner stores, one checkout) is paid for as a whole.
     const expected = await groupPayableTotal(supabase, ord);
     if (!Number.isFinite(expected) || Math.abs(expected - Number(amount)) > 0.02) {
@@ -9819,6 +9848,7 @@ app.post('/payments/ecocash/start', requireAuth, async (req, res) => {
     if (ord.payment_method !== 'ecocash' || ord.status !== 'awaiting_payment') {
       return res.status(400).json({ error: 'Order is not awaiting EcoCash payment' });
     }
+    if (await refuseIfStoreClosed(res, ord)) return;
     // A grouped order (two partner stores, one checkout) is paid for as a whole.
     const amount = await groupPayableTotal(supabase, ord);
     if (!Number.isFinite(amount) || amount <= 0) {
@@ -9927,11 +9957,15 @@ app.get('/payments/ecocash/status/:orderId', requireAuth, async (req, res) => {
     if (!ord) return res.status(404).json({ error: 'Order not found' });
     if (ord.customer_id !== req.userId) return res.status(403).json({ error: 'Forbidden' });
     if (ord.payment_status === 'paid') return res.json({ status: 'completed', orderStatus: ord.status });
+    if (ord.payment_status === 'refunded') return res.json({ status: 'refunded', orderStatus: ord.status });
 
     const payment = await latestEcocashPayment(ord.id);
     if (!payment) return res.json({ status: 'none', orderStatus: ord.status });
     const status = await syncEcocashPayment(payment);
-    return res.json({ status, orderStatus: ord.status });
+    // Paid after the store closed: the order was cancelled and the money put in the wallet.
+    const { data: after } = await supabase.from('orders').select('status, payment_status').eq('id', ord.id).maybeSingle();
+    if (after?.payment_status === 'refunded') return res.json({ status: 'refunded', orderStatus: after.status });
+    return res.json({ status, orderStatus: after?.status || ord.status });
   } catch (error) {
     console.error('[EcoCash] status error:', error);
     return res.status(500).json({ error: 'Failed to check EcoCash payment' });
@@ -10220,7 +10254,9 @@ app.get('/payments/pesepay/status', requireAuth, async (req, res) => {
     }
 
     const paid = isPesepay && ['paid', 'completed'].includes(paymentStatus);
-    const failed = ['failed', 'cancelled', 'canceled'].includes(paymentStatus);
+    // Refunded: paid after the store closed, so cancelled and put in the wallet.
+    const refunded = paymentStatus === 'refunded';
+    const failed = refunded || ['failed', 'cancelled', 'canceled'].includes(paymentStatus);
 
     return res.json({
       orderId: order.id,
@@ -10230,6 +10266,7 @@ app.get('/payments/pesepay/status', requireAuth, async (req, res) => {
       orderStatus: order.status,
       confirmed: paid,
       failed,
+      refunded,
     });
   } catch (error) {
     console.error('get /payments/pesepay/status error:', error);
@@ -10292,6 +10329,7 @@ app.post('/payments/smilepay/start', requireAuth, async (req, res) => {
     if (ord.payment_method !== 'smilepay' || ord.status !== 'awaiting_payment') {
       return res.status(400).json({ error: 'Order is not awaiting Smile Cash payment' });
     }
+    if (await refuseIfStoreClosed(res, ord)) return;
     if (['paid', 'completed'].includes(String(ord.payment_status || '').toLowerCase())) {
       return res.status(409).json({ error: 'Order already paid', alreadyPaid: true });
     }
@@ -10433,7 +10471,9 @@ app.get('/payments/smilepay/status', requireAuth, async (req, res) => {
     }
 
     const paid = isSmilePay && ['paid', 'completed'].includes(paymentStatus);
-    const failed = isSmilePay && ['failed', 'cancelled', 'canceled'].includes(paymentStatus);
+    // Refunded: paid after the store closed, so cancelled and put in the wallet.
+    const refunded = isSmilePay && paymentStatus === 'refunded';
+    const failed = refunded || (isSmilePay && ['failed', 'cancelled', 'canceled'].includes(paymentStatus));
     return res.json({
       orderId: order.id,
       orderNumber: order.order_number || null,
@@ -10442,6 +10482,7 @@ app.get('/payments/smilepay/status', requireAuth, async (req, res) => {
       orderStatus: order.status,
       confirmed: paid,
       failed,
+      refunded,
     });
   } catch (error) {
     console.error('get /payments/smilepay/status error:', error);
